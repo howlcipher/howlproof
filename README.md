@@ -528,6 +528,15 @@ forecasts and judgments are REQUIRES_EXTERNAL_VALIDATION, hypotheses and uncited
 are INCONCLUSIVE, and an empty acceptance contract still yields INSUFFICIENT_EVIDENCE.
 Sourced claims reach SUPPORTED/REFUTED only on evidence whose bytes were observed by
 `howlproof acquire` (pass `--acquisition-store`); declared independence confers nothing.
+
+Pass `--scope-file PATH` to `howlproof evaluate` to bind a caller-owned
+JSON scope object into the sealed bundle (`scope.json` and manifest
+`scope_sha256`, which digests the serialized `scope.json` bytes written into the
+bundle) before attestation. The scope file must be a regular,
+non-symlink UTF-8 JSON object outside the evaluated target containing no
+secret keys or credentials. Bundles evaluated without `--scope-file` omit
+`scope.json` and `scope_sha256` and load as before; when present on a
+verified bundle, `attestation.verify` returns `scope_sha256` and `scope`.
 See [docs/research_claims.md](docs/research_claims.md).
 
 ## Evidence authenticity

@@ -83,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="write the bundle inside the artifact; refused by default",
     )
+    evaluate.add_argument(
+        "--scope-file",
+        type=Path,
+        help="optional caller-owned JSON object sealed as scope.json inside the bundle",
+    )
     evaluate.add_argument("--json", action="store_true", help="print the result document")
     evaluate.add_argument(
         "--fail-under", choices=[v.value for v in Verdict], help="exit 0 for this verdict or better"
@@ -391,6 +396,7 @@ def _evaluate(args: argparse.Namespace) -> int:
             allow_evidence_in_target=args.allow_evidence_in_target,
             config_source=source,
             acquisition_store=args.acquisition_store,
+            scope_file=args.scope_file,
         )
     except EvaluationError as error:
         return _fail(str(error), EXIT_USAGE)
