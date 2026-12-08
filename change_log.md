@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+Add optional `--scope-file` support to `howlproof evaluate`, binding a caller-owned
+non-symlink external JSON scope object into `scope.json` and `manifest.json` (`scope_sha256`)
+before sealing, verifying its integrity in `Bundle.load`, and surfacing verified scope data
+from `attestation.verify`.
+
 Fix CI on `main`, red since the research claims evaluator merge. `ruff format --check`
 failed first and hid two more failures: nine lines over flake8's 100 characters, and
 `docs/evaluators.md` missing the `research.claims` evaluator and `research` profile. Lines

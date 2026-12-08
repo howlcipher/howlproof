@@ -108,7 +108,7 @@ def verify(bundle: Path, signature: Path, allowed_signers: Path, identity: str) 
     after, _ = _manifest(bundle.resolve())
     if payload != after:
         raise SignatureError("manifest changed during signature verification")
-    return {
+    outcome = {
         "authenticated": True,
         "authority": "ADVISORY",
         "identity": identity,
@@ -117,3 +117,7 @@ def verify(bundle: Path, signature: Path, allowed_signers: Path, identity: str) 
         "verdict": loaded["result"]["verdict"],
         "manifest_sha256": hashlib.sha256(payload).hexdigest(),
     }
+    if "scope" in loaded:
+        outcome["scope_sha256"] = loaded["manifest"]["scope_sha256"]
+        outcome["scope"] = loaded["scope"]
+    return outcome

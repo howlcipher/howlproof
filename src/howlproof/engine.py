@@ -15,7 +15,15 @@ from typing import Any
 
 from howlproof import __version__
 from howlproof.config import ProofConfig
-from howlproof.evidence import AUTHORITY, HANDOFF_SCHEMA, RESULT_SCHEMA, Bundle, environment_probe
+from howlproof.evidence import (
+    AUTHORITY,
+    HANDOFF_SCHEMA,
+    RESULT_SCHEMA,
+    Bundle,
+    BundleError,
+    environment_probe,
+    read_scope_file,
+)
 from howlproof.ledger import Ledger
 from howlproof.model import (
     Adversary,
@@ -49,10 +57,19 @@ def evaluate(
     allow_evidence_in_target: bool = False,
     config_source: str = "",
     acquisition_store: Path | None = None,
+    scope_file: Path | None = None,
 ) -> dict[str, Any]:
     """Run one evaluation and return the sealed bundle's result document."""
     started = time.monotonic()
+    scope_data: dict[str, Any] | None = None
+    if scope_file is not None:
+        try:
+            scope_data = read_scope_file(scope_file, target_root)
+        except BundleError as error:
+            raise EvaluationError(str(error)) from error
     bundle = Bundle.create(evidence_root, target_root, allow_evidence_in_target)
+    if scope_data is not None:
+        bundle.write_json("scope.json", scope_data)
     evaluators = select(registry, config.profiles, config.adversaries)
     if not evaluators:
         raise EvaluationError(
@@ -172,7 +189,8 @@ def evaluate(
             "completed_at": result["completed_at"],
             "verdict": outcome.verdict.value,
             "evaluators": [e.checker for e in evaluators],
-        }
+        },
+        scoped=scope_file is not None,
     )
     result["manifest"] = manifest
     result["path"] = str(bundle.path)

@@ -7,8 +7,10 @@ the verdict is an assertion rather than a finding.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,142 @@ SECRET_PATTERNS = (
 )
 
 SECRET_KEYS = frozenset({"authorization", "api_key", "password", "token", "access_token", "secret"})
+
+
+MAX_SCOPE_BYTES = 262_144
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+MAX_SCOPE_DEPTH = 16
+
+
+def _check_scope_depth(root: Any, max_depth: int = MAX_SCOPE_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(root, 0)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > max_depth:
+            raise BundleError(f"scope file exceeds maximum nesting depth ({max_depth})")
+        if isinstance(value, dict):
+            for child in value.values():
+                stack.append((child, depth + 1))
+        elif isinstance(value, list):
+            for child in value:
+                stack.append((child, depth + 1))
+
+
+def _parse_strict_scope_json(raw: str) -> dict[str, Any]:
+    def no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise BundleError(f"duplicate JSON key in scope file: {key}")
+            result[key] = value
+        return result
+
+    def no_special_float(token: str) -> Any:
+        raise BundleError(f"unsupported JSON number token in scope file: {token}")
+
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise BundleError(f"non-finite JSON float in scope file: {token}")
+        return value
+
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=no_duplicates,
+            parse_constant=no_special_float,
+            parse_float=finite_float,
+        )
+    except (ValueError, RecursionError) as error:
+        if isinstance(error, BundleError):
+            raise
+        raise BundleError(f"scope file is not valid JSON: {error}") from error
+    if not isinstance(parsed, dict) or not parsed:
+        raise BundleError("scope file must be a non-empty JSON object")
+    _check_scope_depth(parsed)
+    return parsed
+
+
+def _read_regular_bounded(
+    path: Path, max_bytes: int = MAX_SCOPE_BYTES
+) -> tuple[bytes, os.stat_result]:
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise BundleError("scope file must be a regular non-symlink file")
+    except OSError as error:
+        raise BundleError(f"scope file is unreadable: {error}") from error
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        raise BundleError(f"scope file could not be opened: {error}") from error
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BundleError("scope file must be a regular file")
+        if st.st_size > max_bytes:
+            raise BundleError(f"scope file exceeds {max_bytes} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, max_bytes + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise BundleError(f"scope file exceeds {max_bytes} bytes")
+    finally:
+        os.close(fd)
+    return b"".join(chunks), st
+
+
+def _has_secret_key(root: Any) -> bool:
+    stack: list[Any] = [root]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if str(key).lower() in SECRET_KEYS:
+                    return True
+                stack.append(child)
+        elif isinstance(value, list):
+            stack.extend(value)
+    return False
+
+
+def read_scope_file(path: Path, target_root: Path) -> dict[str, Any]:
+    """Read and validate an external pre-seal scope JSON file without following symlinks."""
+    resolved_target = target_root.resolve()
+    raw_bytes, st = _read_regular_bounded(path, MAX_SCOPE_BYTES)
+    try:
+        resolved_scope = path.resolve(strict=True)
+        resolved_st = resolved_scope.stat()
+    except OSError as error:
+        raise BundleError(f"scope file is unreadable: {error}") from error
+    if (resolved_st.st_dev, resolved_st.st_ino) != (st.st_dev, st.st_ino):
+        raise BundleError("scope file changed during path resolution")
+    if resolved_scope == resolved_target or resolved_target in resolved_scope.parents:
+        raise BundleError("refusing scope file inside the artifact under evaluation")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise BundleError("scope file must be valid UTF-8") from error
+    data = _parse_strict_scope_json(text)
+    if _has_secret_key(data):
+        raise BundleError("scope file must not contain secret keys or sensitive tokens")
+    try:
+        scrubbed = scrub(data)
+    except RecursionError as error:
+        raise BundleError("scope file exceeds maximum inspection depth") from error
+    if scrubbed != data:
+        raise BundleError("scope file must not contain secret keys or sensitive tokens")
+    serialized = (json.dumps(scrubbed, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(serialized) > MAX_SCOPE_BYTES:
+        raise BundleError(f"serialized scope file exceeds {MAX_SCOPE_BYTES} bytes")
+    return data
 
 
 def redact(text: str) -> str:
@@ -117,7 +255,10 @@ class Bundle:
     def write_json(self, name: str, value: Any) -> None:
         target = self._safe(name)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(scrub(value), indent=2, ensure_ascii=False) + "\n")
+        target.write_text(
+            json.dumps(scrub(value), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
         target.chmod(0o600)
 
     def write_text(self, name: str, value: str) -> None:
@@ -151,7 +292,7 @@ class Bundle:
 
     # -- sealing ----------------------------------------------------------
 
-    def seal(self, manifest: dict[str, Any]) -> dict[str, Any]:
+    def seal(self, manifest: dict[str, Any], *, scoped: bool = False) -> dict[str, Any]:
         """Write the manifest last, carrying a digest of everything else in the bundle."""
         manifest = {
             "schema": RUN_SCHEMA,
@@ -163,11 +304,20 @@ class Bundle:
         }
         # Hash bytes, not decoded text: a screenshot is evidence too, and decoding it
         # with replacement characters would make two different images hash alike.
-        manifest["file_hashes"] = {
+        file_hashes = {
             str(p.relative_to(self.path)): digest_bytes(p.read_bytes())
             for p in sorted(self.path.rglob("*"))
             if p.is_file() and p != self.path / "manifest.json"
         }
+        manifest["file_hashes"] = file_hashes
+        if scoped:
+            if "scope.json" not in file_hashes:
+                raise BundleError("scoped bundle is missing scope.json")
+            if (self.path / "scope.json").stat().st_size > MAX_SCOPE_BYTES:
+                raise BundleError(f"scope file exceeds {MAX_SCOPE_BYTES} bytes")
+            manifest["scope_sha256"] = file_hashes["scope.json"]
+        elif "scope.json" in file_hashes:
+            raise BundleError("unscoped bundle cannot contain scope.json")
         self.write_json("manifest.json", manifest)
         return manifest
 
@@ -233,6 +383,24 @@ class Bundle:
                 json.loads(p.read_text()) for p in sorted((path / "findings").glob("*.json"))
             ],
         }
+        has_scope_file = "scope.json" in hashes
+        has_scope_digest = "scope_sha256" in manifest
+        if has_scope_file != has_scope_digest:
+            raise BundleError("bundle scope digest and scope.json must both be present")
+        if has_scope_digest:
+            scope_sha256 = manifest.get("scope_sha256")
+            if not isinstance(scope_sha256, str) or not _SHA256_RE.fullmatch(scope_sha256):
+                raise BundleError("invalid scope_sha256 in bundle manifest")
+            if hashes.get("scope.json") != scope_sha256:
+                raise BundleError("bundle scope_sha256 does not match scope.json")
+            scope_bytes, _ = _read_regular_bounded(path / "scope.json", MAX_SCOPE_BYTES)
+            if digest_bytes(scope_bytes) != scope_sha256:
+                raise BundleError("scope.json changed during bundle verification")
+            try:
+                scope_text = scope_bytes.decode("utf-8")
+            except UnicodeDecodeError as error:
+                raise BundleError("bundle scope.json must be valid UTF-8") from error
+            result["scope"] = _parse_strict_scope_json(scope_text)
         return result
 
 
