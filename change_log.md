@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+Place canonical project planning in HowlProject. Preserve evaluation boundaries
+and keep them in the documentation claim scan.
+
 Add optional `--scope-file` support to `howlproof evaluate`, binding a caller-owned
 non-symlink external JSON scope object into `scope.json` and `manifest.json` (`scope_sha256`)
 before sealing, verifying its integrity in `Bundle.load`, and surfacing verified scope data
