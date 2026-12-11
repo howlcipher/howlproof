@@ -218,7 +218,7 @@ def test_an_aggregate_finding_keeps_its_identity_as_its_count_changes():
         category="other",
         severity=Severity.INFORMATIONAL,
         title="34 absolute documentation claims are unverified",
-        summary="The documentation asserts these without qualification: ROADMAP.md:8 never ...",
+        summary="The documentation asserts these without qualification: docs/evaluation-boundaries.md:8 never ...",
         fingerprint_basis=basis,
     )
     assert first.fingerprint == later.fingerprint

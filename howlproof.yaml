@@ -75,7 +75,6 @@ cli:
 docs:
   claim_sources:
     - README.md
-    - ROADMAP.md
     - docs/*.md
 
 web:

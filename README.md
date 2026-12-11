@@ -484,7 +484,8 @@ These are the same commands CI runs.
 - [Ecosystem boundaries](docs/ecosystem.md) — how it sits beside ChangeOps, Plane and a future HowlGuard
 - [Evaluators](docs/evaluators.md) — every check, what it establishes and what it does not
 - [Dogfood](docs/dogfood.md) — real evaluations of real ecosystem components
-- [Roadmap](ROADMAP.md)
+- [Evaluation boundaries](docs/evaluation-boundaries.md)
+- The root `.howlproject` marker identifies the canonical plan in the Howl workspace.
 - [Readiness and remaining work](docs/readiness.md)
 
 MIT licensed. Beta for trusted local artifacts on Linux.
