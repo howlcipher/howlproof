@@ -4,8 +4,8 @@
 
 Add `docs/signed_evidence_reconciliation.md`, which checks the archived signed-evidence
 roadmap claims against the current signing, scope and ingestion contracts. It marks which
-claims are shipped and tested, which are unverified adoption, and which are superseded or
-open. Documentation only; no behavior change.
+claims are shipped and tested, shipped within stated limits, unverified adoption,
+superseded or open. Documentation only; no behavior change.
 
 Place canonical project planning in HowlProject. Preserve evaluation boundaries
 and keep them in the documentation claim scan.
