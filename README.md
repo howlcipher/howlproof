@@ -487,6 +487,7 @@ These are the same commands CI runs.
 - [Evaluation boundaries](docs/evaluation-boundaries.md)
 - The root `.howlproject` marker identifies the canonical plan in the Howl workspace.
 - [Readiness and remaining work](docs/readiness.md)
+- [Signed evidence reconciliation](docs/signed_evidence_reconciliation.md): archived signing claims checked against current contracts
 
 MIT licensed. Beta for trusted local artifacts on Linux.
 
