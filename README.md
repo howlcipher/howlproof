@@ -202,6 +202,50 @@ Workspace preparation refuses an artifact edited while its files are copied.
 A statement that a defect was repaired never produces `VERIFIED_FIXED`. Only a
 re-execution does.
 
+## Regression replay
+
+`howlproof replay-fixed` repeats previously verified fixes (`VERIFIED_FIXED`
+entries in a historical ledger) against explicitly selected revisions of a local
+Git repository without modifying the historical ledger, historical bundles, or
+target repository:
+
+```bash
+howlproof replay-fixed \
+  --ledger /path/to/historical-proof \
+  --repo /path/to/local-repo \
+  --revision main \
+  --revision v1.2.0 \
+  --output-root /tmp/howlproof-replay \
+  --json
+```
+
+Use `--artifact <name>` to restrict replay to one artifact identity, `--config
+<path>` to supply an explicit contract, and `--allow-network` only when a
+replayed evaluator requires network access.
+
+- `--output-root` must be strictly separate from `--ledger` and `--repo`
+  (equal, nested, parent-overlapping, or symlinked roots are refused with exit
+  `2`).
+- Unknown or invalid Git revisions are refused with exit `2`. Each resolved
+  commit SHA is materialized into a fresh temporary directory via `git archive`
+  and checked with read-only access to the historical ledger and repository.
+- Fresh evidence bundles are written under
+  `<output-root>/<run-id>/<sha[:12]>/<finding-id>/`, and the advisory summary
+  is written atomically to `<output-root>/<run-id>/replay-report.json` with
+  schema `howlproof.replay_fixed/v1` and `authority: ADVISORY`.
+- Exit codes: `0` when at least one finding was replayed and each replayed
+  item returned `STILL_FIXED`; `30` when any replayed item returned `REGRESSED`;
+  `40` when zero `VERIFIED_FIXED` findings matched or any item returned
+  `INCONCLUSIVE` (such as a missing or tampered historical bundle, or a check
+  that did not reach `VERIFIED`); `2` on usage, path, symlink, or revision
+  errors; `4` on target mutation during replay or re-evaluation.
+- The scheduled workflow `.github/workflows/replay-fixed.yml` runs weekly and
+  on `workflow_dispatch` against a self-contained synthetic three-commit Git
+  fixture to verify `STILL_FIXED` (exit `0`), `REGRESSED` (exit `30`), and an
+  unchanged historical ledger and repository. Operators running regression
+  replay against real ledgers supply their own local `--ledger`, `--repo`,
+  `--revision`, and separate `--output-root`.
+
 ## Evidence
 
 ```

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+Add `howlproof replay-fixed` (`src/howlproof/regression_replay.py`) to replay
+`VERIFIED_FIXED` findings from a read-only historical ledger against selected
+local Git revisions materialized via safe `git archive` extraction into fresh
+temporary directories, emitting `howlproof.replay_fixed/v1` (`authority: ADVISORY`)
+strictly under a separate `--output-root` without mutating historical bundles,
+`ledger.json`, or the target repository. Refuses path overlaps, symlinks, and
+invalid revisions (exit `2`), flags target mutation during replay or
+re-evaluation (exit `4`), distinguishes `STILL_FIXED` (exit `0`), `REGRESSED`
+(exit `30`), and `INSUFFICIENT_EVIDENCE` / `INCONCLUSIVE` on missing, tampered,
+or non-verified checks (exit `40`). Updates `howlproof interop --json` to list
+`replay-fixed` and adds commit-pinned `.github/workflows/replay-fixed.yml`
+exercising a synthetic multi-revision fixture on a weekly schedule and manual
+dispatch.
+
 Add `docs/signed_evidence_reconciliation.md`, which checks the archived signed-evidence
 roadmap claims against the current signing, scope and ingestion contracts. It marks which
 claims are shipped and tested, shipped within stated limits, unverified adoption,
