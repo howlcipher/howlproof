@@ -370,14 +370,12 @@ and no sibling component requires a change to consume them.
 | `verification-plan` | `ai.verification_plan/v1` | HowlPlane's verification artifacts |
 | `changeops` | A human-readable advisory | Nothing. HowlChangeOps has no ingest path for an external verdict, and the file says so |
 
-Every handoff carries `authority: ADVISORY`. HowlProof issues verdicts; HowlPlane
-decides what to do about them and HowlChangeOps owns promotion and rollback.
+The bundle's `handoff.json` records `authority: ADVISORY`. HowlProof issues verdicts.
+HowlPlane decides what to do about them and HowlChangeOps owns promotion and rollback.
 
-These are tested rather than asserted. `tests/test_handoff.py` validates every
-emitted document against a vendored copy of HowlPlane's published JSON Schema,
-which is closed and rejects unknown fields. Two of the three emitters failed that
-test when it was first written and were corrected; the `plane` handoff was also
-run end to end through HowlPlane's own `reconcile --findings-file`.
+`tests/test_handoff.py` validates each rendered YAML finding, each JSONL evidence
+entry and the CLI's JSON verification plan against HowlPlane's vendored schemas.
+It checks the two Markdown handoffs separately.
 
 ## Limitations
 
@@ -441,8 +439,8 @@ version.
 The suite also registers an evaluator that deliberately writes into its target and
 asserts the evaluation is invalidated, and drives the real command line with an
 artifact whose own declared command edits itself mid-evaluation, asserting exit
-code 4. Every emitted ecosystem handoff is validated against a vendored copy of
-HowlPlane's closed JSON Schema.
+code 4. The [handoff tests](tests/test_handoff.py) check rendered output against
+the three [HowlPlane schemas](tests/ecosystem_schemas/README.md).
 
 ```bash
 python -m playwright install chromium   # the browser checks need one
@@ -514,11 +512,26 @@ establish that an old bundle describes today's working tree. Evaluate the repair
 artifact afresh before ingestion. There is no HTTP service. For remote untrusted
 artifacts, OS isolation and authenticated provenance remain outstanding.
 
-Cross-repository check:
+The vendored schemas and the CLI integration job use reviewed HowlPlane revision
+`4aaab9b2b282e2d89e10b789a5b2644f73ea2ebf` (`v0.2.0`). The v1 changes are
+additive. Scheduled drift checks still compare against HowlPlane's `main`.
+
+| Schema | Additions |
+| --- | --- |
+| `review-finding` | Optional `criterion` |
+| `evidence-entry` | The five new actions are `implementation_refusals_recorded`, `constraint_command_not_granted`, `constraint_commands_unchecked`, `remediation_refusals_recorded` and `findings_deferred_as_follow_ups` |
+| `verification-plan` | Optional `metadata` and `timeout_seconds` on each step |
+
+Required fields are unchanged. Findings, evidence entries, plans and plan steps
+still reject unknown fields.
+
+To check the schemas and CLI locally, use a checkout at that revision in
+`../howlplane` and put its installed `howlplane` on `PATH`. The real CLI test
+skips when `HOWLPROOF_PLANE` is empty or unset.
 
 ```bash
-HOWLPROOF_PLANE=$(command -v howlplane) pytest -q tests/test_plane_bridge.py
 python scripts/check_ecosystem_contracts.py --plane-root ../howlplane
+HOWLPROOF_PLANE=$(command -v howlplane) pytest -q tests/test_handoff.py tests/test_plane_bridge.py
 ```
 
 ## Research claims

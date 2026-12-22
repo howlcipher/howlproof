@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Refresh the three vendored HowlPlane schemas and pin CLI integration to
+`4aaab9b2b282e2d89e10b789a5b2644f73ea2ebf` (`v0.2.0`). The v1 schemas add
+optional `criterion` on review findings, five evidence entry actions and optional
+`metadata` and `timeout_seconds` on verification plan steps. Validate the JSON
+verification plan emitted by the CLI alongside rendered findings and evidence
+entries. HowlProof's emitted fields and advisory authority are unchanged.
+
 Add `docs/signed_evidence_reconciliation.md`, which checks the archived signed-evidence
 roadmap claims against the current signing, scope and ingestion contracts. It marks which
 claims are shipped and tested, shipped within stated limits, unverified adoption,
