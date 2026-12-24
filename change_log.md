@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+Harden how `howlproof replay-fixed` materializes a revision. It now writes raw
+blobs from `git ls-tree` and `git cat-file`, not `git archive`, so export
+attributes and replace refs cannot hide a file and target repository filters do
+not run. Symlinks and submodules are listed in the new `materialized` report
+field. A revision that cannot be materialized, or a finding whose file was not
+seen, is `INCONCLUSIVE`; that includes a build output that Git does not hold.
+Other revisions are still replayed, and a report is written when replay stops on
+an error. An enclosing repository's ignore rules no
+longer apply to the copy, and symlinks directly under `/` are accepted.
+
 Refresh the three vendored HowlPlane schemas and pin CLI integration to
 `4aaab9b2b282e2d89e10b789a5b2644f73ea2ebf` (`v0.2.0`). The v1 schemas add
 optional `criterion` on review findings, five evidence entry actions and optional
@@ -11,10 +21,10 @@ entries. HowlProof's emitted fields and advisory authority are unchanged.
 
 Add `howlproof replay-fixed` (`src/howlproof/regression_replay.py`) to replay
 `VERIFIED_FIXED` findings from a read-only historical ledger against selected
-local Git revisions materialized via safe `git archive` extraction into fresh
-temporary directories, emitting `howlproof.replay_fixed/v1` (`authority: ADVISORY`)
-strictly under a separate `--output-root` without mutating historical bundles,
-`ledger.json`, or the target repository. Refuses path overlaps, symlinks, and
+local Git revisions materialized into fresh temporary directories, emitting
+`howlproof.replay_fixed/v1` (`authority: ADVISORY`) strictly under a separate
+`--output-root` without mutating historical bundles, `ledger.json`, or the target
+repository. Refuses path overlaps, symlinks (except one directly under `/`), and
 invalid revisions (exit `2`), flags target mutation during replay or
 re-evaluation (exit `4`), distinguishes `STILL_FIXED` (exit `0`), `REGRESSED`
 (exit `30`), and `INSUFFICIENT_EVIDENCE` / `INCONCLUSIVE` on missing, tampered,

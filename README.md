@@ -225,14 +225,44 @@ replayed evaluator requires network access.
 
 - `--output-root` must be strictly separate from `--ledger` and `--repo`
   (equal, nested, parent-overlapping, or symlinked roots are refused with exit
-  `2`).
-- Unknown or invalid Git revisions are refused with exit `2`. Each resolved
-  commit SHA is materialized into a fresh temporary directory via `git archive`
-  and checked with read-only access to the historical ledger and repository.
+  `2`). A symlink directly under the filesystem root, such as `/home` on Fedora
+  Atomic, is allowed; any other symlink in these paths is refused.
+- Unknown or invalid Git revisions are refused with exit `2` before anything is
+  replayed. Each resolved commit is materialized into a fresh temporary directory
+  by listing its tree and writing the raw bytes of each blob. No checkout,
+  archive, filter or textconv runs, and replace refs and export attributes are
+  not applied. During replay Git is told not to look for a repository above that
+  directory.
+- Each revision has one 300 second deadline for its Git work: resolving it,
+  listing its tree and reading its blobs. Time spent evaluating, or on other
+  revisions, does not count. A revision that cannot even be resolved in time
+  is refused with exit `2`.
+- Symlinks and submodules are not created. Each revision has a row in the
+  report's `materialized` list with `revision`, `files`, `skipped` (at most 50
+  rows of `path` and `kind`), `skipped_count` and `error`. When no finding is
+  selected, nothing is materialized and each row says so. Git LFS content is not
+  fetched, so an LFS file is only its pointer. Files too large for `evaluate` to
+  copy are not copied to the evaluator here either.
+- A revision that cannot be materialized makes each selected finding at that
+  revision `INCONCLUSIVE`, and the other revisions are still replayed. Causes
+  include a Git error, that deadline, the file, entry or byte caps, and
+  an unsafe tree: a path that is empty, absolute, not UTF-8, or has a `.`, `..`
+  or `.git` part (any letter case), or an entry mode other than `100644`,
+  `100755`, `120000` or `160000`.
+- A finding is also `INCONCLUSIVE` when the file in its `location` is a symlink,
+  a submodule (or lies beneath one of these), a Git LFS pointer or too large to
+  copy, or when the evaluation reports that it saw a Git work tree. The same
+  applies to a build output that the contract adds with `include_ignored`, when
+  Git does not hold it at that revision, and to a file in a directory that
+  HowlProof skips (such as `node_modules`) unless the contract adds it. Any other
+  file that no longer exists is left to the evaluator.
 - Fresh evidence bundles are written under
   `<output-root>/<run-id>/<sha[:12]>/<finding-id>/`, and the advisory summary
   is written atomically to `<output-root>/<run-id>/replay-report.json` with
-  schema `howlproof.replay_fixed/v1` and `authority: ADVISORY`.
+  schema `howlproof.replay_fixed/v1` and `authority: ADVISORY`. If replay stops
+  on an error after the run directory exists, the report holds the results so
+  far and the reason, and never says `STILL_FIXED` overall. A killed process or
+  an unwritable output root can still leave no report.
 - Exit codes: `0` when at least one finding was replayed and each replayed
   item returned `STILL_FIXED`; `30` when any replayed item returned `REGRESSED`;
   `40` when zero `VERIFIED_FIXED` findings matched or any item returned

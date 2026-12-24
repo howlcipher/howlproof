@@ -10,11 +10,16 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
+import signal
 import subprocess
-import tarfile
 import tempfile
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -22,6 +27,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from howlproof import __version__
+from howlproof import target as target_limits
 from howlproof.config import ProofConfig, default_config, find_config, read_config
 from howlproof.engine import EvaluationError, evaluate
 from howlproof.evaluators import build_registry
@@ -37,30 +43,28 @@ from howlproof.reproduce import (
     registry_has,
     replay,
 )
-from howlproof.target import MAX_FILE_BYTES, MAX_FILES, TargetError
+from howlproof.target import MAX_FILES, SKIP_DIRS, TargetError
 
 REPLAY_SCHEMA = "howlproof.replay_fixed/v1"
-MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 512 * 1024 * 1024
-MAX_TAR_MEMBERS = MAX_FILES + 5_000
+MAX_LISTING_BYTES = 64 * 1024 * 1024
+MAX_TREE_ENTRIES = MAX_FILES + 5_000
+#: Wall-clock budget for all the Git work on one revision, rev-parse included.
+GIT_DEADLINE_SECONDS = 300.0
+_MAX_SKIPPED_ROWS = 50
 _COPY_CHUNK = 64 * 1024
-_GIT_OVERRIDE_VARS = frozenset(
-    {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    }
-)
+_FILE_MODES = {b"100644": 0o600, b"100755": 0o700}
+_SKIPPED_MODES = {b"120000": "symlink", b"160000": "submodule"}
+_LFS_PREFIX = b"version https://git-lfs.github.com/spec/"
 
 STATUS_STILL_FIXED = "STILL_FIXED"
 STATUS_REGRESSED = "REGRESSED"
 STATUS_INCONCLUSIVE = "INCONCLUSIVE"
 REPORT_INSUFFICIENT = "INSUFFICIENT_EVIDENCE"
 
-_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_LINE_SUFFIX_RE = re.compile(r":\d+$")
 
 _HistoricalLookup = tuple[
     dict[str, Any] | None,
@@ -68,6 +72,29 @@ _HistoricalLookup = tuple[
     str | None,
     str,
 ]
+#: Path, permission bits and blob id of one regular file in a revision's tree.
+_TreeFile = tuple[str, int, bytes]
+
+
+@dataclass
+class _Materialised:
+    """What one revision's materialisation wrote, left out, or failed on."""
+
+    files: int = 0
+    skipped: dict[str, str] = field(default_factory=dict)
+    lfs_pointers: set[str] = field(default_factory=set)
+    oversized: set[str] = field(default_factory=set)
+    error: str = ""
+
+    def to_row(self, revision: str) -> dict[str, Any]:
+        listed = list(self.skipped.items())[:_MAX_SKIPPED_ROWS]
+        return {
+            "revision": revision,
+            "files": self.files,
+            "skipped": [{"path": path, "kind": kind} for path, kind in listed],
+            "skipped_count": len(self.skipped),
+            "error": self.error,
+        }
 
 
 class ReplayIntegrityError(RuntimeError):
@@ -100,7 +127,8 @@ def replay_fixed(
         ledger_root, repo_root, output_root
     )
     explicit_config = read_config(config_path) if config_path is not None else None
-    resolved_revisions = _resolve_revisions(resolved_repo, revisions)
+    git_seconds_used = _resolve_revisions(resolved_repo, revisions)
+    resolved_revisions = list(git_seconds_used)
 
     ledger = Ledger.open(resolved_ledger)
     selected = [
@@ -128,65 +156,132 @@ def replay_fixed(
                     "nothing could be replayed to establish regression absence"
                 ),
                 report_path=run_dir / "replay-report.json",
+                materialized=[
+                    _Materialised(error="not materialized: no finding was selected").to_row(sha)
+                    for sha in resolved_revisions
+                ],
             )
         )
         _write_report_atomic(run_dir / "replay-report.json", report)
         return report
 
-    active_registry = registry if registry is not None else build_registry()
-
-    # Locate historical bundles once per finding before materializing revisions.
-    historical_lookup: dict[tuple[str, str, str], _HistoricalLookup] = {}
-    for entry in selected:
-        key = (str(entry["artifact"]), str(entry["id"]), str(entry["fingerprint"]))
-        historical_lookup[key] = _locate_historical_bundle(resolved_ledger, entry)
-
     results: list[dict[str, Any]] = []
-    for sha in resolved_revisions:
-        with tempfile.TemporaryDirectory(prefix="howlproof-replay-rev-") as scratch:
-            scratch_path = Path(scratch)
-            tar_path = scratch_path / "revision.tar"
-            revision_dir = scratch_path / "tree"
-            _archive_revision(resolved_repo, sha, tar_path)
-            _safe_extract_tar(tar_path, revision_dir)
+    materialized: list[dict[str, Any]] = []
 
-            used_dirs: set[str] = set()
-            for entry in selected:
-                key = (str(entry["artifact"]), str(entry["id"]), str(entry["fingerprint"]))
-                loaded_bundle, historical_finding, bundle_path, locate_error = historical_lookup[
-                    key
-                ]
-                item_dir_name = _unique_safe_segment(str(entry["id"]), used_dirs)
-                item_evidence_root = run_dir / sha[:12] / item_dir_name
-                item = _replay_one(
-                    sha=sha,
-                    entry=entry,
-                    loaded_bundle=loaded_bundle,
-                    historical_finding=historical_finding,
-                    historical_bundle_path=bundle_path,
-                    locate_error=locate_error,
-                    revision_dir=revision_dir,
-                    item_evidence_root=item_evidence_root,
-                    explicit_config=explicit_config,
-                    allow_network=allow_network,
-                    registry=active_registry,
-                )
-                results.append(item)
-
-    report = scrub(
-        _build_report(
-            run_id=run_id,
-            ledger_root=resolved_ledger,
-            repo_root=resolved_repo,
-            revisions=resolved_revisions,
-            artifact_filter=artifact,
-            results=results,
-            reason=_summary_reason(results),
-            report_path=run_dir / "replay-report.json",
+    def finish(reason: str, *, complete: bool) -> dict[str, Any]:
+        report: dict[str, Any] = scrub(
+            _build_report(
+                run_id=run_id,
+                ledger_root=resolved_ledger,
+                repo_root=resolved_repo,
+                revisions=resolved_revisions,
+                artifact_filter=artifact,
+                results=results,
+                reason=reason,
+                report_path=run_dir / "replay-report.json",
+                materialized=materialized,
+                complete=complete,
+            )
         )
-    )
-    _write_report_atomic(run_dir / "replay-report.json", report)
-    return report
+        _write_report_atomic(run_dir / "replay-report.json", report)
+        return report
+
+    try:
+        active_registry = registry if registry is not None else build_registry()
+
+        # Locate historical bundles once per finding before materializing revisions.
+        historical_lookup: dict[tuple[str, str, str], _HistoricalLookup] = {}
+        for entry in selected:
+            key = (str(entry["artifact"]), str(entry["id"]), str(entry["fingerprint"]))
+            historical_lookup[key] = _locate_historical_bundle(resolved_ledger, entry)
+
+        for sha in resolved_revisions:
+            with tempfile.TemporaryDirectory(prefix="howlproof-replay-rev-") as scratch:
+                revision_dir = Path(scratch).resolve() / "tree"
+                record = _Materialised()
+                try:
+                    _materialise_revision(
+                        resolved_repo, sha, revision_dir, record, git_seconds_used[sha]
+                    )
+                except (OSError, ValueError) as error:
+                    record.error = f"revision {sha} could not be materialized: {error}"
+                materialized.append(record.to_row(sha))
+
+                used_dirs: set[str] = set()
+                with _isolated_git_discovery(revision_dir):
+                    for entry in selected:
+                        key = (str(entry["artifact"]), str(entry["id"]), str(entry["fingerprint"]))
+                        loaded_bundle, historical_finding, bundle_path, locate_error = (
+                            historical_lookup[key]
+                        )
+                        recorded = _recorded_outputs(loaded_bundle)
+                        unseen = record.error or _unseen_location(
+                            historical_finding or {},
+                            record,
+                            revision_dir,
+                            recorded,
+                            explicit_config.include_ignored if explicit_config else recorded,
+                        )
+                        if unseen:
+                            results.append(
+                                _unseen_item(sha, entry, historical_finding, bundle_path, unseen)
+                            )
+                            continue
+                        item_dir_name = _unique_safe_segment(str(entry["id"]), used_dirs)
+                        item = _replay_one(
+                            sha=sha,
+                            entry=entry,
+                            loaded_bundle=loaded_bundle,
+                            historical_finding=historical_finding,
+                            historical_bundle_path=bundle_path,
+                            locate_error=locate_error,
+                            revision_dir=revision_dir,
+                            item_evidence_root=run_dir / sha[:12] / item_dir_name,
+                            explicit_config=explicit_config,
+                            allow_network=allow_network,
+                            registry=active_registry,
+                        )
+                        results.append(item)
+    except BaseException as error:
+        kind = (
+            "replay integrity violation"
+            if isinstance(error, ReplayIntegrityError)
+            else f"replay stopped early with {type(error).__name__}"
+        )
+        # A report that cannot be written must not replace the original error.
+        with suppress(OSError):
+            finish(f"{kind}: {error}", complete=False)
+        raise
+
+    return finish(_summary_reason(results), complete=True)
+
+
+def _unseen_item(
+    sha: str,
+    entry: dict[str, Any],
+    historical_finding: dict[str, Any] | None,
+    historical_bundle_path: str | None,
+    reason: str,
+) -> dict[str, Any]:
+    """An item whose evaluator never ran because it could not see the revision's content."""
+    return {
+        "revision": sha,
+        "artifact": str(entry["artifact"]),
+        "finding_id": str(entry["id"]),
+        "fingerprint": str(entry["fingerprint"]),
+        "check_id": str((historical_finding or {}).get("check_id", "")),
+        "historical_bundle": historical_bundle_path,
+        "status": STATUS_INCONCLUSIVE,
+        "replay_outcome": None,
+        "replay_reason": "",
+        "replay_steps": [],
+        "evidence_bundle": None,
+        "reason": reason,
+        "limitation": (
+            "nothing was replayed or evaluated, so regression status is undetermined "
+            "for this revision"
+        ),
+    }
 
 
 def _validate_roots(
@@ -236,163 +331,314 @@ def _validate_roots(
 
 
 def _reject_symlink_path(path: Path, label: str) -> None:
-    if path.is_symlink():
+    if path.is_symlink() and not _is_system_link(Path(os.path.abspath(path))):
         raise ValueError(f"{label} must not be a symlink: {path}")
     # Walk every ancestor component, even when the leaf or an intermediate child already exists.
     probe = Path(os.path.abspath(path))
-    while True:
-        if probe.is_symlink():
+    while probe.parent != probe:
+        if probe.is_symlink() and not _is_system_link(probe):
             raise ValueError(f"{label} must not live beneath a symlink: {probe}")
-        parent = probe.parent
-        if parent == probe:
-            break
-        probe = parent
+        probe = probe.parent
+
+
+def _is_system_link(path: Path) -> bool:
+    """True directly under the filesystem root, such as /home on Fedora Atomic."""
+    return path.parent == path.parent.parent
 
 
 def _git_env() -> dict[str, str]:
-    return {key: val for key, val in os.environ.items() if key not in _GIT_OVERRIDE_VARS}
+    env = {key: val for key, val in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    return env
 
 
 def _paths_overlap(first: Path, second: Path) -> bool:
     return first == second or first in second.parents or second in first.parents
 
 
-def _resolve_revisions(repo_root: Path, revisions: Sequence[str]) -> list[str]:
+def _resolve_revisions(repo_root: Path, revisions: Sequence[str]) -> dict[str, float]:
+    """Map each commit id, in order, to the deadline seconds that resolving it used."""
     if not revisions:
         raise ValueError("at least one --revision must be specified")
-    resolved: list[str] = []
+    resolved: dict[str, float] = {}
     for raw in revisions:
         if not isinstance(raw, str):
             raise ValueError(f"invalid revision: {raw!r}")  # noqa: TRY004
         rev = raw.strip()
         if not rev or rev.startswith("-") or any(ch.isspace() for ch in rev):
             raise ValueError(f"invalid revision expression: {raw!r}")
+        unresolved = f"revision {rev!r} could not be resolved to a commit in {repo_root}"
+        started = time.monotonic()
+        deadline = started + GIT_DEADLINE_SECONDS
+        args = ("rev-parse", "--verify", f"{rev}^{{commit}}")
         try:
-            completed = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "--verify", f"{rev}^{{commit}}"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30,
-                env=_git_env(),
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            raise ValueError(f"git rev-parse failed for {rev!r}: {error}") from error
-        sha = completed.stdout.strip()
-        if completed.returncode != 0 or not _SHA40_RE.fullmatch(sha):
-            detail = (completed.stderr or completed.stdout).strip()
-            raise ValueError(
-                f"revision {rev!r} could not be resolved to a commit in {repo_root}"
-                + (f": {detail}" if detail else "")
-            )
-        if sha not in resolved:
-            resolved.append(sha)
+            with _git_child(repo_root, args, deadline) as process:
+                assert process.stdout is not None
+                output = process.stdout.read(_COPY_CHUNK)
+                _finish_git(process, "rev-parse", deadline)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{unresolved}: {error}") from error
+        sha = output.decode("ascii", errors="replace").strip()
+        if not _SHA_RE.fullmatch(sha):
+            raise ValueError(unresolved)
+        resolved[sha] = resolved.get(sha, 0.0) + time.monotonic() - started
     return resolved
 
 
-def _archive_revision(repo_root: Path, sha: str, tar_path: Path) -> None:
-    try:
-        process = subprocess.Popen(
-            ["git", "-C", str(repo_root), "archive", "--format=tar", sha],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=_git_env(),
-        )
-    except OSError as error:
-        raise ValueError(f"git archive failed for {sha}: {error}") from error
-    assert process.stdout is not None
-    assert process.stderr is not None
-    total = 0
-    try:
-        with tar_path.open("wb") as stream:
-            while chunk := process.stdout.read(_COPY_CHUNK):
-                total += len(chunk)
-                if total > MAX_ARCHIVE_BYTES:
-                    process.kill()
-                    process.wait(timeout=10)
-                    raise ValueError(f"archived revision {sha} exceeds {MAX_ARCHIVE_BYTES} bytes")
-                stream.write(chunk)
-        stderr_bytes = process.stderr.read(_COPY_CHUNK)
-        code = process.wait(timeout=120)
-    except (OSError, subprocess.SubprocessError) as error:
+def _kill_git(process: subprocess.Popen[bytes]) -> None:
+    """Kill an unreaped Git child together with anything it started."""
+    if process.returncode is not None:
+        return
+    if os.name == "posix":
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+    else:
         process.kill()
-        process.wait(timeout=10)
-        raise ValueError(f"git archive failed for {sha}: {error}") from error
-    if code != 0:
-        detail = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"git archive failed for {sha}: {detail or code}")
 
 
-def _safe_extract_tar(tar_path: Path, dest_dir: Path) -> None:
-    """Extract only regular files and directories strictly inside dest_dir."""
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_resolved = dest_dir.resolve()
-    member_count = 0
-    file_count = 0
-    extracted_bytes = 0
+def _check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise ValueError(f"git exceeded the {GIT_DEADLINE_SECONDS:g} second deadline")
+
+
+@contextmanager
+def _git_child(
+    repo_root: Path, args: Sequence[str], deadline: float
+) -> Iterator[subprocess.Popen[bytes]]:
+    """Run one Git command that is killed at the deadline and always reaped.
+
+    stderr is discarded so a noisy child can never block on a full pipe.
+    """
+    process = subprocess.Popen(
+        ["git", "-C", str(repo_root), *args],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=_git_env(),
+        start_new_session=os.name == "posix",
+    )
+    # The timer ends a blocked read or write: a killed child closes its pipes.
+    timer = threading.Timer(max(0.0, deadline - time.monotonic()), _kill_git, (process,))
+    timer.daemon = True
     try:
-        with tarfile.open(tar_path, mode="r:") as archive:
-            for member in archive:
-                if member.type == tarfile.XGLTYPE:
-                    continue
-                member_count += 1
-                if member_count > MAX_TAR_MEMBERS:
-                    raise ValueError(f"archived revision exceeds {MAX_TAR_MEMBERS} tar members")
-                if not (member.isreg() or member.isdir()):
-                    raise ValueError(
-                        f"refusing unsafe tar member {member.name!r} (type {member.type!r})"
-                    )
-                target_path = _safe_member_path(dest_resolved, member.name)
-                if member.isdir():
-                    target_path.mkdir(parents=True, exist_ok=True)
-                    continue
-                file_count += 1
-                if file_count > MAX_FILES:
-                    raise ValueError(f"archived revision exceeds {MAX_FILES} files")
-                if member.size < 0 or member.size > MAX_FILE_BYTES:
-                    raise ValueError(f"archived file {member.name!r} exceeds maximum allowed size")
-                if extracted_bytes + member.size > MAX_EXTRACTED_BYTES:
-                    raise ValueError(
-                        f"archived revision exceeds cumulative {MAX_EXTRACTED_BYTES} bytes"
-                    )
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                extracted = archive.extractfile(member)
-                if extracted is None:
-                    raise ValueError(f"unable to read archived file {member.name!r}")
-                with extracted, target_path.open("wb") as out:
-                    written = 0
-                    while chunk := extracted.read(_COPY_CHUNK):
-                        written += len(chunk)
-                        extracted_bytes += len(chunk)
-                        if written > MAX_FILE_BYTES:
-                            raise ValueError(
-                                f"archived file {member.name!r} exceeds maximum allowed size"
-                            )
-                        if extracted_bytes > MAX_EXTRACTED_BYTES:
-                            raise ValueError(
-                                f"archived revision exceeds cumulative {MAX_EXTRACTED_BYTES} bytes"
-                            )
-                        out.write(chunk)
-                mode = 0o700 if (member.mode & 0o111) else 0o600
-                target_path.chmod(mode)
-    except tarfile.TarError as error:
-        raise ValueError(f"invalid revision tar archive: {error}") from error
+        timer.start()
+        yield process
+    except (OSError, ValueError):
+        # Report the deadline, not the broken pipe or short read that it caused.
+        _check_deadline(deadline)
+        raise
+    finally:
+        timer.cancel()
+        _kill_git(process)
+        process.wait()
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                with suppress(OSError):
+                    stream.close()
 
 
-def _safe_member_path(dest_resolved: Path, raw_name: str) -> Path:
-    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
-        raise ValueError(f"refusing invalid tar path: {raw_name!r}")
-    posix = PurePosixPath(raw_name)
-    if posix.is_absolute() or ".." in posix.parts:
-        raise ValueError(f"refusing escaping tar path: {raw_name!r}")
-    relative_parts = [part for part in posix.parts if part not in ("", ".")]
-    if not relative_parts:
-        return dest_resolved
-    candidate = dest_resolved.joinpath(*relative_parts)
-    resolved = candidate.resolve()
-    if resolved != dest_resolved and dest_resolved not in resolved.parents:
-        raise ValueError(f"tar path escapes extraction directory: {raw_name!r}")
-    return resolved
+def _finish_git(process: subprocess.Popen[bytes], command: str, deadline: float) -> None:
+    code = process.wait()
+    _check_deadline(deadline)
+    if code != 0:
+        raise ValueError(f"git {command} exited with status {code}")
+
+
+def _read_listing(repo_root: Path, sha: str, deadline: float) -> bytes:
+    listing = bytearray()
+    args = ("ls-tree", "-r", "-z", "--full-tree", sha)
+    with _git_child(repo_root, args, deadline) as process:
+        assert process.stdout is not None
+        while chunk := process.stdout.read(_COPY_CHUNK):
+            _check_deadline(deadline)
+            listing += chunk
+            if len(listing) > MAX_LISTING_BYTES:
+                raise ValueError(f"revision tree listing exceeds {MAX_LISTING_BYTES} bytes")
+        _finish_git(process, "ls-tree", deadline)
+    return bytes(listing)
+
+
+def _safe_tree_name(raw: bytes) -> str:
+    try:
+        name = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        shown = raw.decode("utf-8", errors="backslashreplace")
+        raise ValueError(f"refusing unsafe tree path that is not UTF-8: {shown!r}") from error
+    # An empty or absolute name splits into an empty part.
+    if any(part in ("", ".", "..") or part.lower() == ".git" for part in name.split("/")):
+        raise ValueError(f"refusing unsafe tree path: {name!r}")
+    return name
+
+
+def _parse_listing(listing: bytes, record: _Materialised) -> list[_TreeFile]:
+    """Validate every entry before any is written; record the ones never written."""
+    rows = [row for row in listing.split(b"\0") if row]
+    if len(rows) > MAX_TREE_ENTRIES:
+        raise ValueError(f"revision exceeds {MAX_TREE_ENTRIES} tree entries")
+    files: list[_TreeFile] = []
+    for row in rows:
+        meta, tab, raw_name = row.partition(b"\t")
+        fields = meta.split()
+        if not tab or len(fields) != 3:
+            raise ValueError("refusing malformed git ls-tree output")
+        mode, _kind, oid = fields
+        name = _safe_tree_name(raw_name)
+        if mode in _SKIPPED_MODES:
+            record.skipped[name] = _SKIPPED_MODES[mode]
+        elif mode in _FILE_MODES:
+            files.append((name, _FILE_MODES[mode], oid))
+        else:
+            raise ValueError(f"refusing unsafe tree mode {mode!r} for {name!r}")
+    if len(files) > MAX_FILES:
+        raise ValueError(f"revision exceeds {MAX_FILES} files")
+    return files
+
+
+def _write_blobs(
+    repo_root: Path,
+    files: list[_TreeFile],
+    dest_dir: Path,
+    record: _Materialised,
+    deadline: float,
+) -> None:
+    total = 0
+    with _git_child(repo_root, ("cat-file", "--batch"), deadline) as process:
+        assert process.stdin is not None
+        assert process.stdout is not None
+        for name, mode, oid in files:
+            _check_deadline(deadline)
+            process.stdin.write(oid + b"\n")
+            process.stdin.flush()
+            header = process.stdout.readline(_COPY_CHUNK).split()
+            if len(header) != 3 or header[0] != oid or header[1] != b"blob":
+                raise ValueError(f"git cat-file could not read the blob for {name!r}")
+            remaining = int(header[2])
+            total += remaining
+            if total > MAX_EXTRACTED_BYTES:
+                raise ValueError(f"revision exceeds cumulative {MAX_EXTRACTED_BYTES} bytes")
+
+            path = dest_dir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            head = b""
+            # Exclusive creation refuses a tree that names one path twice.
+            with path.open("xb") as out:
+                while remaining:
+                    _check_deadline(deadline)
+                    chunk = process.stdout.read(min(_COPY_CHUNK, remaining))
+                    if not chunk:
+                        raise ValueError(f"git cat-file output ended early at {name!r}")
+                    head += chunk[: len(_LFS_PREFIX) - len(head)]
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            path.chmod(mode)
+            if process.stdout.read(1) != b"\n":
+                raise ValueError(f"git cat-file output is malformed after {name!r}")
+            record.files += 1
+            # Written all the same: Target lists such a file and does not copy it.
+            if int(header[2]) > target_limits.MAX_FILE_BYTES:
+                record.oversized.add(name)
+            if head == _LFS_PREFIX:
+                record.lfs_pointers.add(name)
+        process.stdin.close()
+        _finish_git(process, "cat-file", deadline)
+
+
+def _materialise_revision(
+    repo_root: Path,
+    sha: str,
+    dest_dir: Path,
+    record: _Materialised,
+    seconds_used: float = 0.0,
+) -> None:
+    """Write a revision's raw blobs under dest_dir: no checkout, archive or filter.
+
+    ``seconds_used`` is what earlier Git work already took from this revision's deadline.
+    """
+    deadline = time.monotonic() + GIT_DEADLINE_SECONDS - seconds_used
+    files = _parse_listing(_read_listing(repo_root, sha, deadline), record)
+    dest_dir.mkdir(parents=True)
+    _write_blobs(repo_root, files, dest_dir, record, deadline)
+
+
+@contextmanager
+def _isolated_git_discovery(revision_dir: Path) -> Iterator[None]:
+    """Stop Git from finding any repository above the materialised tree."""
+    saved = {key: value for key, value in os.environ.items() if key.startswith("GIT_")}
+    for key in saved:
+        del os.environ[key]
+    os.environ["GIT_CEILING_DIRECTORIES"] = str(revision_dir.resolve().parent)
+    try:
+        yield
+    finally:
+        for key in [key for key in os.environ if key.startswith("GIT_")]:
+            del os.environ[key]
+        os.environ.update(saved)
+
+
+def _recorded_outputs(loaded_bundle: dict[str, Any] | None) -> list[str]:
+    """The include_ignored entries of the contract that the historical evaluation used."""
+    contract = (loaded_bundle or {}).get("config")
+    entries = contract.get("include_ignored") if isinstance(contract, dict) else None
+    return [str(entry) for entry in entries] if isinstance(entries, list) else []
+
+
+def _covers(entries: Sequence[str], path: PurePosixPath) -> bool:
+    names = {path.as_posix(), *(parent.as_posix() for parent in path.parents)}
+    return any(posixpath.normpath(entry) in names for entry in entries)
+
+
+def _unseen_location(
+    finding: dict[str, Any],
+    record: _Materialised,
+    revision_dir: Path,
+    recorded_outputs: Sequence[str],
+    replayed_outputs: Sequence[str],
+) -> str:
+    """Why the evaluator could not see the finding's own file, or an empty string.
+
+    The two lists are the include_ignored entries of the recorded contract and of the
+    contract used for this replay.
+    """
+    location = _location_path(finding)
+    if not location:
+        return ""
+    path = PurePosixPath(location)
+    for candidate in (path, *path.parents):
+        kind = record.skipped.get(candidate.as_posix())
+        if kind is not None:
+            return (
+                f"the finding's file {location!r} was not materialized: "
+                f"{candidate.as_posix()!r} is a {kind} at this revision"
+            )
+    if path.as_posix() in record.lfs_pointers:
+        return (
+            f"the finding's file {location!r} is a Git LFS pointer at this revision; "
+            "LFS content is not fetched"
+        )
+    if path.as_posix() in record.oversized:
+        return f"the finding's file {location!r} is too large and is not copied to the evaluator"
+    present = (revision_dir / path).is_file()
+    if not present and _covers([*recorded_outputs, *replayed_outputs], path):
+        return (
+            f"the finding's file {location!r} is a build output that the contract adds with "
+            "include_ignored, and Git does not hold it at this revision"
+        )
+    if present and SKIP_DIRS.intersection(path.parts) and not _covers(replayed_outputs, path):
+        return (
+            f"the finding's file {location!r} lies in a directory that HowlProof does not "
+            "evaluate, and this contract does not add it with include_ignored"
+        )
+    return ""
+
+
+def _location_path(finding: dict[str, Any]) -> str:
+    raw = _LINE_SUFFIX_RE.sub("", str(finding.get("location") or ""))
+    return PurePosixPath(raw).as_posix() if raw else ""
 
 
 def _locate_historical_bundle(
@@ -729,6 +975,29 @@ def _replay_one(
         )
 
     evidence_bundle = str(eval_result.get("path", "")) or None
+    if target_state.get("is_git"):
+        return {
+            "revision": sha,
+            "artifact": artifact,
+            "finding_id": finding_id,
+            "fingerprint": fingerprint,
+            "check_id": check_id,
+            "historical_bundle": historical_bundle_path,
+            "status": STATUS_INCONCLUSIVE,
+            "replay_outcome": replay_outcome,
+            "replay_reason": replay_reason,
+            "replay_steps": replay_steps,
+            "evidence_bundle": evidence_bundle,
+            "reason": (
+                "the evaluation treated the materialized tree as a Git work tree, "
+                "so an ignore rule may have hidden files from it"
+            ),
+            "limitation": (
+                "an evaluation that may not have seen the revision's content "
+                "cannot establish whether the defect is present"
+            ),
+        }
+
     matched_findings = [
         f for f in eval_result.get("findings", []) if f.get("fingerprint") == fingerprint
     ]
@@ -855,6 +1124,8 @@ def _build_report(
     results: list[dict[str, Any]],
     reason: str,
     report_path: Path,
+    materialized: list[dict[str, Any]] | None = None,
+    complete: bool = True,
 ) -> dict[str, Any]:
     counts = {
         "still_fixed": sum(1 for row in results if row["status"] == STATUS_STILL_FIXED),
@@ -863,7 +1134,7 @@ def _build_report(
     }
     if counts["regressed"] > 0:
         status = STATUS_REGRESSED
-    elif counts["inconclusive"] > 0 or not results:
+    elif counts["inconclusive"] > 0 or not results or not complete:
         status = REPORT_INSUFFICIENT
     else:
         status = STATUS_STILL_FIXED
@@ -882,6 +1153,7 @@ def _build_report(
         "reason": reason,
         "report_path": str(report_path),
         "results": results,
+        "materialized": list(materialized or []),
     }
 
 

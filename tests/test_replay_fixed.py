@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
+import shutil
 import stat
 import subprocess
-import tarfile
+import tempfile
+import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
 
+from howlproof import regression_replay as rr
 from howlproof.cli import main
 from howlproof.evaluators.supplychain import PINNED, USES
 
@@ -39,7 +42,7 @@ def _snapshot_tree(root: Path) -> dict[str, str]:
     return snapshot
 
 
-def _git(repo: Path, *args: str) -> str:
+def _git(repo: Path, *args: str, stdin: str | None = None) -> str:
     env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "HowlProof Test",
@@ -53,6 +56,7 @@ def _git(repo: Path, *args: str) -> str:
         text=True,
         check=True,
         env=env,
+        input=stdin,
     )
     return completed.stdout.strip()
 
@@ -71,6 +75,7 @@ def _build_three_commit_fixture(tmp_path: Path) -> dict[str, Any]:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
+    expires = (date.today() + timedelta(days=365)).isoformat()
     (repo / "howlproof.yaml").write_text(
         "schema_version: 1\n"
         "artifact: replay-fixture\n"
@@ -79,7 +84,7 @@ def _build_three_commit_fixture(tmp_path: Path) -> dict[str, Any]:
         "exclusions:\n"
         "  - check: deps.audit\n"
         "    reason: Offline local test fixture exclusion.\n"
-        "    expires: 2027-01-01\n",
+        f"    expires: {expires}\n",
         encoding="utf-8",
     )
     (repo / "app.py").write_text(f'TOKEN_VALUE = "{_synthetic_token()}"\n', encoding="utf-8")
@@ -346,6 +351,9 @@ def test_replay_fixed_zero_verified_fixed_findings_returns_40(tmp_path, capsys):
     assert report["results"] == []
     assert report["counts"] == {"still_fixed": 0, "regressed": 0, "inconclusive": 0}
     assert report["reason"]
+    [row] = report["materialized"]
+    assert (row["revision"], row["files"]) == (fixture["commit2"], 0)
+    assert "no finding" in row["error"]
     assert (output_root / report["run_id"] / "replay-report.json").is_file()
 
 
@@ -619,43 +627,500 @@ def test_replay_fixed_human_summary_output(tmp_path, capsys):
     assert "replay-report.json" in captured.out
 
 
-@pytest.mark.parametrize(
-    "member_kind",
-    ["absolute", "traversal", "symlink", "hardlink", "fifo"],
-)
-def test_safe_extract_tar_rejects_unsafe_members(tmp_path, member_kind):
-    from howlproof.regression_replay import _safe_extract_tar
+def _plain_repo(tmp_path: Path, files: dict[str, str]) -> tuple[Path, str]:
+    repo = tmp_path / "plain-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    for name, content in files.items():
+        (repo / name).write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "plain")
+    return repo, _git(repo, "rev-parse", "HEAD")
 
-    tar_path = tmp_path / "bad.tar"
-    with tarfile.open(tar_path, "w") as archive:
-        if member_kind == "absolute":
-            info = tarfile.TarInfo("/etc/evil.txt")
-            data = b"x"
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-        elif member_kind == "traversal":
-            info = tarfile.TarInfo("../escape.txt")
-            data = b"x"
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-        elif member_kind == "symlink":
-            info = tarfile.TarInfo("link.txt")
-            info.type = tarfile.SYMTYPE
-            info.linkname = "/etc/passwd"
-            archive.addfile(info)
-        elif member_kind == "hardlink":
-            info = tarfile.TarInfo("hard.txt")
-            info.type = tarfile.LNKTYPE
-            info.linkname = "other.txt"
-            archive.addfile(info)
-        elif member_kind == "fifo":
-            info = tarfile.TarInfo("pipe")
-            info.type = tarfile.FIFOTYPE
-            archive.addfile(info)
+
+@pytest.mark.parametrize(
+    ("mode", "name"),
+    [
+        (b"100644", b"/etc/evil.txt"),
+        (b"100644", b"../escape.txt"),
+        (b"100644", b"a/./b"),
+        (b"100644", b"a//b"),
+        (b"100644", b""),
+        (b"100644", b".git/config"),
+        (b"100644", b"sub/.GiT/config"),
+        (b"120000", b"../link"),
+        (b"100644", b"bad-\xff-name"),
+        (b"010644", b"pipe"),
+        (b"060000", b"devnode"),
+        (b"020000", b"chardev"),
+    ],
+)
+def test_materialiser_rejects_unsafe_entries(tmp_path, monkeypatch, mode, name):
+    repo, sha = _plain_repo(tmp_path, {"ok.txt": "ok\n"})
+    oid = _git(repo, "rev-parse", f"{sha}:ok.txt").encode()
+    listing = mode + b" blob " + oid + b"\t" + name + b"\0"
+    monkeypatch.setattr(rr, "_read_listing", lambda *_args: listing)
+
+    with pytest.raises(ValueError, match="refusing"):
+        rr._materialise_revision(repo, sha, tmp_path / "dest", rr._Materialised())
+    assert not (tmp_path / "escape.txt").exists()
+    assert not (tmp_path / "dest").exists()
+
+
+def test_materialiser_enforces_entry_file_and_byte_caps(tmp_path, monkeypatch):
+    repo, sha = _plain_repo(tmp_path, {"f0.txt": "abcd", "f1.txt": "abcd"})
+
+    for constant, limit, message in (
+        ("MAX_TREE_ENTRIES", 1, "tree entries"),
+        ("MAX_FILES", 1, "files"),
+        ("MAX_EXTRACTED_BYTES", 5, "cumulative"),
+        ("MAX_LISTING_BYTES", 5, "listing"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(rr, constant, limit)
+            with pytest.raises(ValueError, match=message):
+                rr._materialise_revision(repo, sha, tmp_path / constant, rr._Materialised())
+
+
+@pytest.mark.parametrize("case", ["committed", "info", "replace"])
+def test_replay_fixed_attributes_and_replace_refs_cannot_hide_defect(tmp_path, capsys, case):
+    fixture = _build_three_commit_fixture(tmp_path)
+    repo = fixture["repo"]
+    revision = fixture["commit3"]
+    if case == "committed":
+        (repo / ".gitattributes").write_text("app.py export-ignore\n", encoding="utf-8")
+        _git(repo, "add", ".gitattributes")
+        _git(repo, "commit", "-m", "hide")
+        revision = _git(repo, "rev-parse", "HEAD")
+    elif case == "info":
+        (repo / ".git" / "info").mkdir(exist_ok=True)
+        (repo / ".git" / "info" / "attributes").write_text(
+            "app.py export-ignore\n", encoding="utf-8"
+        )
+    else:
+        _git(repo, "replace", fixture["commit3"], fixture["commit2"])
+    capsys.readouterr()
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert code == 30
+    assert report["results"][0]["status"] == "REGRESSED"
+
+
+def test_replay_fixed_never_runs_target_repo_filters(tmp_path, capsys):
+    fixture = _build_three_commit_fixture(tmp_path)
+    repo = fixture["repo"]
+    marker = tmp_path / "filter-ran"
+    _git(repo, "config", "filter.evil.smudge", f"touch '{marker}'; cat")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text("* filter=evil\n", encoding="utf-8")
+    capsys.readouterr()
+
+    code, _report = _replay_cli(fixture, tmp_path, capsys, fixture["commit3"])
+    assert code == 30
+    assert not marker.exists()
+
+
+def test_replay_fixed_skips_links_submodules_and_oversized_files(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    repo = fixture["repo"]
+    _git(repo, "checkout", "-b", "extras", fixture["commit2"])
+    (repo / "link").symlink_to("app.py")
+    (repo / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (repo / "run.sh").chmod(0o755)
+    (repo / "big.bin").write_bytes(b"a" * 5000)
+    _git(repo, "add", "link", "run.sh", "big.bin")
+    _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{fixture['commit1']},vendor/sub")
+    _git(repo, "commit", "-m", "extras")
+    revision = _git(repo, "rev-parse", "HEAD")
+    capsys.readouterr()
+    monkeypatch.setattr("howlproof.target.MAX_FILE_BYTES", 4096)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert code == 0
+    row = report["materialized"][0]
+    assert row["revision"] == revision
+    assert row["files"] == 4
+    assert row["skipped_count"] == 2
+    assert row["skipped"] == [
+        {"path": "link", "kind": "symlink"},
+        {"path": "vendor/sub", "kind": "submodule"},
+    ]
+    assert row["error"] == ""
 
     dest = tmp_path / "dest"
-    with pytest.raises(ValueError):
-        _safe_extract_tar(tar_path, dest)
+    rr._materialise_revision(repo, revision, dest, rr._Materialised())
+    assert stat.S_IMODE((dest / "run.sh").stat().st_mode) == 0o700
+    assert stat.S_IMODE((dest / "app.py").stat().st_mode) == 0o600
+    assert (dest / "big.bin").read_bytes() == b"a" * 5000
+    assert not os.path.lexists(dest / "link")
+    assert not os.path.lexists(dest / "vendor" / "sub")
+
+
+def test_replay_fixed_limits_listed_skipped_entries(tmp_path, capsys):
+    fixture = _build_three_commit_fixture(tmp_path)
+    repo = fixture["repo"]
+    _git(repo, "checkout", "-b", "links", fixture["commit2"])
+    for index in range(55):
+        (repo / f"link{index:02d}").symlink_to("app.py")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "links")
+    capsys.readouterr()
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, _git(repo, "rev-parse", "HEAD"))
+    assert code == 0
+    assert report["materialized"][0]["skipped_count"] == 55
+    assert len(report["materialized"][0]["skipped"]) == 50
+
+
+@pytest.mark.parametrize("unsafe", [".git", ".GIT"])
+def test_replay_fixed_bad_revision_does_not_abort_run(tmp_path, capsys, unsafe):
+    fixture = _build_three_commit_fixture(tmp_path)
+    repo = fixture["repo"]
+    blob = _git(repo, "hash-object", "-w", "--stdin", stdin="[core]\n")
+    inner = _git(repo, "mktree", stdin=f"100644 blob {blob}\tconfig\n")
+    root = _git(repo, "mktree", stdin=f"040000 tree {inner}\t{unsafe}\n")
+    bad = _git(repo, "commit-tree", root, "-m", "crafted")
+    capsys.readouterr()
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, bad, fixture["commit2"])
+    assert code == 40
+    assert [row["status"] for row in report["results"]] == ["INCONCLUSIVE", "STILL_FIXED"]
+    assert "unsafe" in report["results"][0]["reason"]
+    assert "unsafe" in report["materialized"][0]["error"]
+    assert report["materialized"][1]["error"] == ""
+    assert Path(report["report_path"]).is_file()
+
+
+def _fake_git(
+    tmp_path: Path, monkeypatch, cat_file_script: str, rev_parse_script: str = ":"
+) -> None:
+    real = shutil.which("git")
+    assert real is not None
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in\n'
+        f'*" cat-file "*) {cat_file_script} ;;\n'
+        f'*" rev-parse --verify "*) {rev_parse_script} ;;\n'
+        "esac\n"
+        f'exec "{real}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+def test_replay_fixed_hanging_git_hits_deadline_and_leaves_no_child(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    pids = tmp_path / "pids"
+    _fake_git(tmp_path, monkeypatch, f"sleep 30 & echo $$ $! > '{pids}'; wait; exit 1")
+    monkeypatch.setattr(rr, "GIT_DEADLINE_SECONDS", 1.0)
+
+    started = time.monotonic()
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["commit2"])
+    assert time.monotonic() - started < 10
+    assert code == 40
+    assert report["results"][0]["status"] == "INCONCLUSIVE"
+    assert "deadline" in report["results"][0]["reason"]
+    recorded = [int(value) for value in pids.read_text().split()]
+    assert len(recorded) == 2
+    for _ in range(100):
+        if not any(_is_running(pid) for pid in recorded):
+            break
+        time.sleep(0.02)
+    assert not any(_is_running(pid) for pid in recorded)
+
+
+def test_replay_fixed_hanging_rev_parse_exits_2_within_the_deadline(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    pids = tmp_path / "pids"
+    _fake_git(tmp_path, monkeypatch, ":", f"sleep 30 & echo $$ $! > '{pids}'; wait; exit 1")
+    monkeypatch.setattr(rr, "GIT_DEADLINE_SECONDS", 1.0)
+    output_root = tmp_path / "replay-out"
+
+    started = time.monotonic()
+    code = main(
+        [
+            "replay-fixed",
+            "--ledger",
+            str(fixture["ledger"]),
+            "--repo",
+            str(fixture["repo"]),
+            "--revision",
+            fixture["commit2"],
+            "--output-root",
+            str(output_root),
+            "--json",
+        ]
+    )
+    assert time.monotonic() - started < 10
+    assert code == 2
+    assert "deadline" in json.loads(capsys.readouterr().err)["error"]
+    assert not output_root.exists()
+    recorded = [int(value) for value in pids.read_text().split()]
+    assert len(recorded) == 2
+    for _ in range(100):
+        if not any(_is_running(pid) for pid in recorded):
+            break
+        time.sleep(0.02)
+    assert not any(_is_running(pid) for pid in recorded)
+
+
+def test_replay_fixed_rev_parse_time_counts_against_the_revision_deadline(
+    tmp_path, capsys, monkeypatch
+):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    # Each call fits the deadline alone; together they do not.
+    _fake_git(tmp_path, monkeypatch, "sleep 1.2", "sleep 1.2")
+    monkeypatch.setattr(rr, "GIT_DEADLINE_SECONDS", 2.0)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["commit2"])
+    assert code == 40
+    assert report["results"][0]["status"] == "INCONCLUSIVE"
+    assert "deadline" in report["materialized"][0]["error"]
+
+
+def test_replay_fixed_git_stderr_flood_does_not_block(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    _fake_git(tmp_path, monkeypatch, "head -c 4000000 /dev/zero >&2")
+    monkeypatch.setattr(rr, "GIT_DEADLINE_SECONDS", 20.0)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["commit2"])
+    assert code == 0
+    assert report["results"][0]["status"] == "STILL_FIXED"
+
+
+def test_replay_fixed_enclosing_repository_cannot_hide_defect(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    enclosing = tmp_path / "enclosing"
+    (enclosing / "scratch").mkdir(parents=True)
+    _git(enclosing, "init", "-b", "main")
+    (enclosing / ".gitignore").write_text("scratch/\n", encoding="utf-8")
+    monkeypatch.setattr(tempfile, "tempdir", str(enclosing / "scratch"))
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", "/nonexistent")
+    monkeypatch.setenv("GIT_DIR", str(enclosing / ".git"))
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["commit3"])
+    assert code == 30
+    assert report["results"][0]["status"] == "REGRESSED"
+    assert os.environ["GIT_CEILING_DIRECTORIES"] == "/nonexistent"
+    assert os.environ["GIT_DIR"] == str(enclosing / ".git")
+
+
+def test_replay_fixed_evaluation_seeing_git_is_inconclusive(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    monkeypatch.setattr(
+        rr,
+        "evaluate",
+        lambda **kwargs: {
+            "path": str(kwargs["evidence_root"] / "hp-git"),
+            "findings": [],
+            "checks": [{"check_id": "secrets.scan", "status": "VERIFIED"}],
+            "target": {"is_git": True, "tree_digest_before": "a", "tree_digest_after": "a"},
+        },
+    )
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["commit2"])
+    assert code == 40
+    assert report["results"][0]["status"] == "INCONCLUSIVE"
+    assert "Git" in report["results"][0]["reason"]
+
+
+@pytest.mark.parametrize("case", ["symlink", "lfs", "oversized"])
+def test_replay_fixed_unseen_finding_file_is_inconclusive(tmp_path, capsys, monkeypatch, case):
+    fixture = _build_three_commit_fixture(tmp_path)
+    repo = fixture["repo"]
+    _git(repo, "checkout", "-b", "unseen", fixture["commit2"])
+    app = repo / "app.py"
+    if case == "symlink":
+        app.unlink()
+        app.symlink_to("howlproof.yaml")
+    elif case == "lfs":
+        app.write_text(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n",
+            encoding="utf-8",
+        )
+    else:
+        app.write_text("#" * 5000 + "\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "unseen")
+    capsys.readouterr()
+    monkeypatch.setattr("howlproof.target.MAX_FILE_BYTES", 4096)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, _git(repo, "rev-parse", "HEAD"))
+    assert code == 40
+    item = report["results"][0]
+    assert item["status"] == "INCONCLUSIVE"
+    expected = {"symlink": "symlink", "lfs": "LFS", "oversized": "too large"}[case]
+    assert expected in item["reason"]
+
+
+def _build_output_fixture(tmp_path: Path, capsys: Any, *, tracked: bool) -> dict[str, Any]:
+    """A VERIFIED_FIXED finding in a file that only include_ignored makes visible.
+
+    HEAD holds the defect again when the file is tracked. Otherwise no revision holds the file.
+    """
+    repo = tmp_path / "repo"
+    output = repo / "node_modules" / "pkg" / "app.py"
+    output.parent.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    contract = "schema_version: 1\nartifact: outputs\nprofiles: [secrets.scan]\n"
+    (tmp_path / "bare.yaml").write_text(contract, encoding="utf-8")
+    contract += "include_ignored: [node_modules/pkg/]\n"
+    (repo / "howlproof.yaml").write_text(contract, encoding="utf-8")
+    (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+
+    def commit(content: str) -> None:
+        output.write_text(content, encoding="utf-8")
+        _git(repo, "add", ".")
+        if tracked:
+            _git(repo, "add", "-f", str(output))
+        _git(repo, "commit", "--allow-empty", "-m", "step")
+
+    defect = f'TOKEN_VALUE = "{_synthetic_token()}"\n'
+    commit(defect)
+    ledger = tmp_path / "historical-ledger"
+    main(["evaluate", str(repo), "--evidence-root", str(ledger), "--json"])
+    evaluated = json.loads(capsys.readouterr().out)
+    commit("TOKEN_VALUE = None\n")
+    arguments = ["--bundle", evaluated["path"], "--target", str(repo)]
+    [finding] = evaluated["findings"]
+    assert finding["location"].startswith("node_modules/pkg/app.py")
+    assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
+    commit(defect)
+    capsys.readouterr()
+    return {"repo": repo, "ledger": ledger}
+
+
+def test_replay_fixed_build_output_missing_from_git_is_inconclusive(tmp_path, capsys):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD")
+    assert code == 40
+    assert report["results"][0]["status"] == "INCONCLUSIVE"
+    assert "include_ignored" in report["results"][0]["reason"]
+
+
+def test_replay_fixed_file_in_skipped_directory_needs_include_ignored(tmp_path, capsys):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=True)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD")
+    assert code == 30
+    assert report["results"][0]["status"] == "REGRESSED"
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD", config=tmp_path / "bare.yaml")
+    assert code == 40
+    assert "does not evaluate" in report["results"][0]["reason"]
+
+
+def test_replay_fixed_finding_beneath_submodule_is_unseen():
+    record = rr._Materialised(skipped={"vendor": "submodule"})
+    root = Path("/nonexistent")
+    assert "submodule" in rr._unseen_location({"location": "vendor/a.py:3"}, record, root, [], [])
+    assert rr._unseen_location({"location": "gone.py:3"}, record, root, ["gen"], []) == ""
+
+
+def test_replay_fixed_integrity_violation_keeps_partial_report(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    real_evaluate = rr.evaluate
+    calls: list[str] = []
+
+    def evaluate_then_mutate(**kwargs: Any) -> dict[str, Any]:
+        calls.append("x")
+        result = real_evaluate(**kwargs)
+        if len(calls) == 2:
+            result["deciding_rule"] = "integrity"
+        return result
+
+    monkeypatch.setattr(rr, "evaluate", evaluate_then_mutate)
+    output_root = tmp_path / "replay-out"
+    code = main(
+        [
+            "replay-fixed",
+            "--ledger",
+            str(fixture["ledger"]),
+            "--repo",
+            str(fixture["repo"]),
+            "--revision",
+            fixture["commit2"],
+            "--revision",
+            fixture["commit3"],
+            "--output-root",
+            str(output_root),
+            "--json",
+        ]
+    )
+    assert code == 4
+    [report_path] = output_root.glob("*/replay-report.json")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert [row["status"] for row in report["results"]] == ["STILL_FIXED"]
+    assert report["status"] == "INSUFFICIENT_EVIDENCE"
+    assert "integrity violation" in report["reason"]
+    assert len(report["materialized"]) == 2
+
+
+def test_replay_fixed_unexpected_error_still_writes_report(tmp_path, capsys, monkeypatch):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+
+    def boom(**_kwargs: Any) -> None:
+        raise RuntimeError("simulated evaluator crash")
+
+    monkeypatch.setattr(rr, "evaluate", boom)
+    output_root = tmp_path / "replay-out"
+    with pytest.raises(RuntimeError, match="simulated"):
+        rr.replay_fixed(fixture["ledger"], fixture["repo"], [fixture["commit2"]], output_root)
+
+    [report_path] = output_root.glob("*/replay-report.json")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "INSUFFICIENT_EVIDENCE"
+    assert "simulated evaluator crash" in report["reason"]
+
+
+def test_reject_symlink_path_allows_only_root_level_links(monkeypatch):
+    real = Path.is_symlink
+    links = {Path("/howl-root-link"), Path("/howl-dir/nested-link")}
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self in links or real(self))
+
+    for allowed in ("/howl-root-link", "/howl-root-link/user/repo"):
+        rr._reject_symlink_path(Path(allowed), "repo_root")
+    for refused in ("/howl-dir/nested-link", "/howl-dir/nested-link/repo"):
+        with pytest.raises(ValueError, match="symlink"):
+            rr._reject_symlink_path(Path(refused), "repo_root")
+
+
+def _replay_cli(
+    fixture: dict[str, Any],
+    tmp_path: Path,
+    capsys: Any,
+    *revisions: str,
+    config: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    args = ["replay-fixed", "--ledger", str(fixture["ledger"]), "--repo", str(fixture["repo"])]
+    for revision in revisions:
+        args += ["--revision", revision]
+    if config is not None:
+        args += ["--config", str(config)]
+    code = main([*args, "--output-root", str(tmp_path / "replay-out"), "--json"])
+    captured = capsys.readouterr()
+    return code, json.loads(captured.out)
 
 
 def test_workflow_replay_fixed_static_validation():
@@ -699,46 +1164,6 @@ def test_interop_lists_replay_fixed(capsys):
         assert flag in entry["flags"]
 
 
-@pytest.mark.parametrize("member_kind", ["chr", "blk"])
-def test_safe_extract_tar_rejects_device_nodes(tmp_path, member_kind):
-    from howlproof.regression_replay import _safe_extract_tar
-
-    tar_path = tmp_path / "device.tar"
-    with tarfile.open(tar_path, "w") as archive:
-        info = tarfile.TarInfo("devnode")
-        info.type = tarfile.CHRTYPE if member_kind == "chr" else tarfile.BLKTYPE
-        archive.addfile(info)
-
-    with pytest.raises(ValueError, match="unsafe tar member"):
-        _safe_extract_tar(tar_path, tmp_path / "dest")
-
-
-def test_safe_extract_tar_enforces_member_and_byte_caps(tmp_path, monkeypatch):
-    from howlproof import regression_replay as rr
-
-    dir_tar = tmp_path / "dirs.tar"
-    with tarfile.open(dir_tar, "w") as archive:
-        for i in range(4):
-            info = tarfile.TarInfo(f"d{i}")
-            info.type = tarfile.DIRTYPE
-            archive.addfile(info)
-    monkeypatch.setattr(rr, "MAX_TAR_MEMBERS", 3)
-    with pytest.raises(ValueError, match="tar members"):
-        rr._safe_extract_tar(dir_tar, tmp_path / "dest-dirs")
-
-    monkeypatch.setattr(rr, "MAX_TAR_MEMBERS", 100)
-    monkeypatch.setattr(rr, "MAX_EXTRACTED_BYTES", 5)
-    bytes_tar = tmp_path / "bytes.tar"
-    with tarfile.open(bytes_tar, "w") as archive:
-        for i in range(2):
-            data = b"abcd"
-            info = tarfile.TarInfo(f"f{i}.txt")
-            info.size = len(data)
-            archive.addfile(info, io.BytesIO(data))
-    with pytest.raises(ValueError, match="cumulative"):
-        rr._safe_extract_tar(bytes_tar, tmp_path / "dest-bytes")
-
-
 def test_reject_symlink_ancestor_with_existing_child(tmp_path, capsys):
     fixture = _build_three_commit_fixture(tmp_path)
     capsys.readouterr()
@@ -769,7 +1194,6 @@ def test_reject_symlink_ancestor_with_existing_child(tmp_path, capsys):
 
 
 def test_replay_fixed_stdout_is_scrubbed_like_report(tmp_path, capsys, monkeypatch):
-    from howlproof import regression_replay as rr
     from howlproof.reproduce import ReplayResult, StepOutcome
 
     fixture = _build_three_commit_fixture(tmp_path)
