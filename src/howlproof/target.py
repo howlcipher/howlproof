@@ -157,6 +157,10 @@ class Target:
         discovered, is_git = cls._discover(root, is_git)
         extra = cls._expand_ignored(root, include_ignored)
         names = sorted(set(discovered) | set(extra))
+        if not any((root / n).is_file() and not (root / n).is_symlink() for n in names):
+            raise TargetError(
+                f"no file was found in the target, so every check would pass vacuously: {root}"
+            )
 
         digest_before = tree_digest(root, names)
         workspace.mkdir(parents=True, exist_ok=True)
@@ -183,7 +187,10 @@ class Target:
 
     @staticmethod
     def _discover(root: Path, is_git: bool) -> tuple[list[str], bool]:
-        names = _tracked_and_untracked(root) if is_git else None
+        # A root that an enclosing repository ignores would list no files at all, and no
+        # commit describes it, so it is walked like any other directory.
+        ignored = is_git and _git(root, "check-ignore", "-q", ".") is not None
+        names = _tracked_and_untracked(root) if is_git and not ignored else None
         if names is None:
             names = _walked(root)
             is_git = False

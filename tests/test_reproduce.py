@@ -363,6 +363,34 @@ def test_evaluator_of_returns_empty_for_missing_or_non_string_check_id(finding):
     assert _evaluator_of(finding) == ""
 
 
+@pytest.mark.parametrize(
+    "payload,expect,note",
+    [
+        ({"manifest": "MANIFEST.json"}, {"matches": False}, "no path"),
+        ({"paths": ["MANIFEST.json", "README.md"]}, {"exists": True}, "no path"),
+        ({"path": "", "pattern": "x"}, {"matches": False}, "no path"),
+        ({"path": "seed.json", "pointer": "/a", "value": "marker"}, {"matches": True}, "write"),
+        ({"path": "absent.json", "pointer": "/a", "value": "x"}, {"matches": False}, "write"),
+    ],
+)
+def test_replay_step_without_something_to_observe_asserts_nothing(tmp_path, payload, expect, note):
+    from howlproof.reproduce import NOT_SUPPORTED, replay
+
+    (tmp_path / "seed.json").write_text('{"a": "marker"}', encoding="utf-8")
+    finding = {
+        "reproduction": {
+            "steps": [
+                {"kind": "file_probe", "description": "probe", "payload": payload, "expect": expect}
+            ]
+        }
+    }
+    result = replay(finding, tmp_path, ProofConfig(schema_version=1, artifact="fixture"))
+    assert result.outcome == NOT_SUPPORTED
+    [step] = result.steps
+    assert step.matched is None
+    assert note in step.detail["note"]
+
+
 def _write_publication_fixture(root: Path, *, bad_checksum: bool) -> None:
     root.mkdir(parents=True, exist_ok=True)
     files = {

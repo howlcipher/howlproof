@@ -115,7 +115,7 @@ def replay(finding: dict[str, Any], target_root: Path, config: ProofConfig) -> R
     if not asserted:
         return ReplayResult(
             NOT_SUPPORTED,
-            "the reproduction records only setup steps and asserts nothing",
+            "the reproduction asserts nothing that replay can check",
             outcomes,
         )
     if all(step.matched for step in asserted):
@@ -189,7 +189,22 @@ def _run_step(step: dict[str, Any], target: Target, base_url: str) -> StepOutcom
 def _file_probe(
     description: str, payload: dict[str, Any], expect: dict[str, Any], target: Target
 ) -> StepOutcome:
-    path = str(payload.get("path", ""))
+    path = str(payload.get("path") or "")
+    # An empty path is absent everywhere, so it must never count as an observation.
+    if not path:
+        return StepOutcome(
+            description,
+            "file_probe",
+            None,
+            {"note": "no path recorded, so replay has no file to observe"},
+        )
+    if "pointer" in payload:
+        return StepOutcome(
+            description,
+            "file_probe",
+            None,
+            {"note": "the step describes a write that replay never performs"},
+        )
     if "compare_with" in payload:
         other = str(payload["compare_with"])
         if not (target.exists(path) and target.exists(other)):

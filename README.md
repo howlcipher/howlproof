@@ -227,6 +227,28 @@ replayed evaluator requires network access.
   (equal, nested, parent-overlapping, or symlinked roots are refused with exit
   `2`). A symlink directly under the filesystem root, such as `/home` on Fedora
   Atomic, is allowed; any other symlink in these paths is refused.
+- A ledger is tied to the repository: the commit recorded in the historical
+  bundle's `target.json` must exist in `--repo`. Otherwise the item is
+  `INCONCLUSIVE`, nothing is replayed or evaluated for it, and the reason says
+  that the bundle records no commit, or that the commit is not in this repository
+  (wrong repository or shallow clone). `--artifact` selects one artifact of a
+  shared ledger. This shows that the repository holds that commit, not that a
+  selected revision descends from it.
+- An item is `REGRESSED` when the recorded reproduction is confirmed or the
+  original fingerprint is raised again. It is `STILL_FIXED` when neither happens,
+  the original check was emitted, every check of its evaluator is `VERIFIED` or
+  `FAILED`, every finding those checks raise is recorded in the historical bundle
+  as another finding, and every `FAILED` check raised at least one of them. Those
+  ids are listed in `other_open_findings` and in the reason; a check that is
+  `FAILED` still fails for them, and `limitation` says so. A finding that the
+  bundle does not record may be the same defect in a new form, so the item is
+  `INCONCLUSIVE` and the reason names its rule and location.
+- Fingerprints ignore line numbers, so a second instance of a recorded finding
+  with the same rule, file and summary is not told apart from the first. A
+  reproduction only matches what it recorded: some, such as the text match of
+  `markup.escaping`, can still be confirmed after a fix that keeps that text.
+- A recorded step with no file path, or one that describes a write (a `pointer`),
+  asserts nothing, so it can neither confirm nor rule out a regression.
 - Unknown or invalid Git revisions are refused with exit `2` before anything is
   replayed. Each resolved commit is materialized into a fresh temporary directory
   by listing its tree and writing the raw bytes of each blob. No checkout,
@@ -266,8 +288,8 @@ replayed evaluator requires network access.
 - Exit codes: `0` when at least one finding was replayed and each replayed
   item returned `STILL_FIXED`; `30` when any replayed item returned `REGRESSED`;
   `40` when zero `VERIFIED_FIXED` findings matched or any item returned
-  `INCONCLUSIVE` (such as a missing or tampered historical bundle, or a check
-  that did not reach `VERIFIED`); `2` on usage, path, symlink, or revision
+  `INCONCLUSIVE` (such as a missing or tampered historical bundle, an unrecorded
+  finding, or a check that could not run); `2` on usage, path, symlink, or revision
   errors; `4` on target mutation during replay or re-evaluation.
 - The scheduled workflow `.github/workflows/replay-fixed.yml` runs weekly and
   on `workflow_dispatch` against a self-contained synthetic three-commit Git
@@ -298,6 +320,15 @@ own integrity index. A bundle that has been edited does not load.
 Evidence is written **outside** the artifact by default. Writing it inside is
 refused unless `--allow-evidence-in-target` is passed, because an evaluator that
 leaves files in its subject has changed the thing it was measuring.
+
+In a Git work tree the target's files are those Git tracks or would add, so
+ignored files are left out unless `include_ignored` names them. When Git reports
+the target directory itself as ignored by an enclosing repository, every file in
+it is read as for a plain directory and no commit is recorded. In both cases the
+directories that HowlProof skips (such as `node_modules`) stay out unless
+`include_ignored` names them. A target in which no file is found is refused with
+exit `2` by `evaluate`, `reproduce` and `verify-fix`, because every check on it
+would pass vacuously.
 
 ## Profiles
 

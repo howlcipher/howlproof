@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+Tie `howlproof replay-fixed` verdicts to the evidence. A historical bundle whose
+recorded commit is missing from `--repo`, or that records none, is
+`INCONCLUSIVE`. A check that still fails only for findings the same bundle
+records separately is `STILL_FIXED` and lists them in `other_open_findings`; an
+unrecorded finding stays `INCONCLUSIVE`. Evaluators with three-part ids, such as
+`publication.manifest.consistency`, are now found. Reproduction steps with no
+file path, or describing a write, no longer count as observing anything.
+
+Fix ignored targets in `howlproof evaluate`. A directory that an enclosing
+repository ignores was read as empty and could return `PROVEN`; its files are now
+read and no commit is recorded. A target in which no file is found is now refused
+with exit `2`, which also applies to `reproduce` and `verify-fix`.
+
 Harden how `howlproof replay-fixed` materializes a revision. It now writes raw
 blobs from `git ls-tree` and `git cat-file`, not `git archive`, so export
 attributes and replace refs cannot hide a file and target repository filters do

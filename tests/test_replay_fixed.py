@@ -1106,6 +1106,165 @@ def test_reject_symlink_path_allows_only_root_level_links(monkeypatch):
             rr._reject_symlink_path(Path(refused), "repo_root")
 
 
+@pytest.mark.parametrize("case", ["unrelated", "no-commit"])
+def test_replay_fixed_refuses_a_ledger_not_tied_to_the_repository(tmp_path, capsys, case):
+    if case == "unrelated":
+        fixture = _build_three_commit_fixture(tmp_path)
+        capsys.readouterr()
+        fixture["repo"], revision = _plain_repo(tmp_path, {"other.txt": "unrelated\n"})
+        expected = "not in this repository"
+    else:
+        artifact = tmp_path / "plain-artifact"
+        artifact.mkdir()
+        (artifact / "app.py").write_text(f'TOKEN_VALUE = "{_synthetic_token()}"\n')
+        ledger = tmp_path / "historical-ledger"
+        scan = ["--profile", "secrets.scan", "--evidence-root", str(ledger), "--json"]
+        main(["evaluate", str(artifact), *scan])
+        evaluated = json.loads(capsys.readouterr().out)
+        (artifact / "app.py").write_text("TOKEN_VALUE = None\n")
+        [finding] = evaluated["findings"]
+        arguments = ["--bundle", evaluated["path"], "--target", str(artifact)]
+        assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
+        capsys.readouterr()
+        repo, revision = _plain_repo(tmp_path, {"app.py": "TOKEN_VALUE = None\n"})
+        fixture = {"repo": repo, "ledger": ledger}
+        expected = "records no commit"
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert code == 40
+    [item] = report["results"]
+    assert item["status"] == "INCONCLUSIVE"
+    assert expected in item["reason"]
+    assert item["evidence_bundle"] is None
+    assert item["replay_outcome"] is None
+    assert item["other_open_findings"] == []
+    run_dir = tmp_path / "replay-out" / report["run_id"]
+    assert [path.name for path in run_dir.iterdir()] == ["replay-report.json"]
+
+
+_ESCAPER = (
+    'function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;")'
+    '.replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }\n'
+)
+_HANDLER = "const row = `<a onclick=\"pick('${esc(name)}')\">x</a>`;\n"
+_BOUND = "const row = `<a>${esc(name)}</a>`;\n"
+_SINK = 'panel.innerHTML = "<b>" + user + "</b>";\n'
+_NEW_SINK = 'setHTML("<i>" + other + "</i>");\n'
+
+
+def _markup_fixture(tmp_path: Path, capsys: Any) -> dict[str, Any]:
+    """Two markup findings in one bundle; only the handler finding is VERIFIED_FIXED."""
+    repo, _ = _plain_repo(
+        tmp_path,
+        {
+            "howlproof.yaml": (
+                "schema_version: 1\nartifact: markup-fixture\nprofiles: [markup.escaping]\n"
+                "markup:\n  sources: ['*.js']\n  escape_functions: [esc]\n"
+                "  sink_functions: [innerHTML, setHTML]\n"
+            ),
+            "view.js": _ESCAPER + _HANDLER + _SINK,
+        },
+    )
+    ledger = tmp_path / "historical-ledger"
+    main(["evaluate", str(repo), "--evidence-root", str(ledger), "--json"])
+    evaluated = json.loads(capsys.readouterr().out)
+    by_rule = {finding["rule"]: finding["id"] for finding in evaluated["findings"]}
+    assert set(by_rule) == {"markup.escaper_context_mismatch", "markup.sink_without_escaping"}
+
+    (repo / "view.js").write_text(_ESCAPER + _BOUND, encoding="utf-8")
+    _git(repo, "commit", "-am", "fixed")
+    fixed = by_rule["markup.escaper_context_mismatch"]
+    arguments = ["--bundle", evaluated["path"], "--target", str(repo)]
+    assert main(["verify-fix", fixed, *arguments, "--evidence-root", str(ledger)]) == 0
+    capsys.readouterr()
+    return {"repo": repo, "ledger": ledger, "other": by_rule["markup.sink_without_escaping"]}
+
+
+def _commit_view(repo: Path, content: str) -> str:
+    (repo / "view.js").write_text(content, encoding="utf-8")
+    _git(repo, "commit", "--allow-empty", "-am", "view")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_replay_fixed_separately_recorded_finding_does_not_hide_the_fix(tmp_path, capsys):
+    fixture = _markup_fixture(tmp_path, capsys)
+    revision = _commit_view(fixture["repo"], _ESCAPER + _BOUND + _SINK)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert code == 0
+    [item] = report["results"]
+    assert item["status"] == "STILL_FIXED"
+    assert item["other_open_findings"] == [fixture["other"]]
+    assert fixture["other"] in item["reason"]
+    assert "still fails" in item["limitation"]
+
+
+def test_replay_fixed_unrecorded_finding_is_inconclusive(tmp_path, capsys):
+    fixture = _markup_fixture(tmp_path, capsys)
+    revision = _commit_view(fixture["repo"], _ESCAPER + _BOUND + _NEW_SINK)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert code == 40
+    [item] = report["results"]
+    assert item["status"] == "INCONCLUSIVE"
+    assert item["other_open_findings"] == []
+    assert "markup.sink_without_escaping" in item["reason"]
+    assert "view.js:3" in item["reason"]
+
+
+def test_replay_fixed_original_markup_finding_returning_is_regressed(tmp_path, capsys):
+    fixture = _markup_fixture(tmp_path, capsys)
+    revision = _commit_view(fixture["repo"], _ESCAPER + _HANDLER + _SINK)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert code == 30
+    assert report["results"][0]["status"] == "REGRESSED"
+
+
+def test_replay_fixed_publication_manifest_finding_end_to_end(tmp_path, capsys):
+    contract = (
+        "schema_version: 1\nartifact: publication-fixture\n"
+        "profiles: [publication.manifest.consistency]\n"
+    )
+
+    def files(post: str, *, stale: bool = False) -> dict[str, str]:
+        contents = {"howlproof.yaml": contract, "post.txt": post}
+        entries = [
+            {
+                "path": name,
+                "sha256": "0" * 64
+                if stale and name == "post.txt"
+                else hashlib.sha256(content.encode()).hexdigest(),
+            }
+            for name, content in contents.items()
+        ]
+        return {**contents, "MANIFEST.json": json.dumps({"files": entries})}
+
+    repo, _ = _plain_repo(tmp_path, files("first\n", stale=True))
+    ledger = tmp_path / "historical-ledger"
+    main(["evaluate", str(repo), "--evidence-root", str(ledger), "--json"])
+    evaluated = json.loads(capsys.readouterr().out)
+    [finding] = evaluated["findings"]
+
+    def commit(contents: dict[str, str]) -> str:
+        for name, content in contents.items():
+            (repo / name).write_text(content, encoding="utf-8")
+        _git(repo, "commit", "-am", "step")
+        return _git(repo, "rev-parse", "HEAD")
+
+    repaired = commit(files("first\n"))
+    arguments = ["--bundle", evaluated["path"], "--target", str(repo)]
+    assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
+    broken = commit(files("second\n", stale=True))
+    capsys.readouterr()
+    fixture = {"repo": repo, "ledger": ledger}
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, repaired)
+    assert (code, report["results"][0]["status"]) == (0, "STILL_FIXED")
+    code, report = _replay_cli(fixture, tmp_path, capsys, broken)
+    assert (code, report["results"][0]["status"]) == (30, "REGRESSED")
+
+
 def _replay_cli(
     fixture: dict[str, Any],
     tmp_path: Path,

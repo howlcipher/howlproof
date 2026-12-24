@@ -195,6 +195,9 @@ def replay_fixed(
             key = (str(entry["artifact"]), str(entry["id"]), str(entry["fingerprint"]))
             historical_lookup[key] = _locate_historical_bundle(resolved_ledger, entry)
 
+        #: Why each recorded commit cannot be used, or "" when the repository holds it.
+        commit_reasons: dict[str, str] = {}
+
         for sha in resolved_revisions:
             with tempfile.TemporaryDirectory(prefix="howlproof-replay-rev-") as scratch:
                 revision_dir = Path(scratch).resolve() / "tree"
@@ -215,12 +218,21 @@ def replay_fixed(
                             historical_lookup[key]
                         )
                         recorded = _recorded_outputs(loaded_bundle)
-                        unseen = record.error or _unseen_location(
-                            historical_finding or {},
-                            record,
-                            revision_dir,
-                            recorded,
-                            explicit_config.include_ignored if explicit_config else recorded,
+                        unbound = (
+                            _unbound_reason(resolved_repo, loaded_bundle, commit_reasons)
+                            if loaded_bundle is not None and not record.error
+                            else ""
+                        )
+                        unseen = (
+                            record.error
+                            or unbound
+                            or _unseen_location(
+                                historical_finding or {},
+                                record,
+                                revision_dir,
+                                recorded,
+                                explicit_config.include_ignored if explicit_config else recorded,
+                            )
                         )
                         if unseen:
                             results.append(
@@ -241,6 +253,7 @@ def replay_fixed(
                             allow_network=allow_network,
                             registry=active_registry,
                         )
+                        item.setdefault("other_open_findings", [])
                         results.append(item)
     except BaseException as error:
         kind = (
@@ -263,7 +276,7 @@ def _unseen_item(
     historical_bundle_path: str | None,
     reason: str,
 ) -> dict[str, Any]:
-    """An item whose evaluator never ran because it could not see the revision's content."""
+    """An item whose evaluator never ran: unseen content or an unrelated repository."""
     return {
         "revision": sha,
         "artifact": str(entry["artifact"]),
@@ -276,12 +289,42 @@ def _unseen_item(
         "replay_reason": "",
         "replay_steps": [],
         "evidence_bundle": None,
+        "other_open_findings": [],
         "reason": reason,
         "limitation": (
             "nothing was replayed or evaluated, so regression status is undetermined "
             "for this revision"
         ),
     }
+
+
+def _unbound_reason(repo_root: Path, loaded_bundle: dict[str, Any], cache: dict[str, str]) -> str:
+    """Why the bundle's finding cannot be tied to this repository, or an empty string."""
+    target = loaded_bundle.get("target")
+    commit = target.get("commit") if isinstance(target, dict) else None
+    if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
+        return (
+            "the historical bundle records no commit, so its finding cannot be tied "
+            "to this repository"
+        )
+    if commit not in cache:
+        cache[commit] = _missing_commit_reason(repo_root, commit)
+    return cache[commit]
+
+
+def _missing_commit_reason(repo_root: Path, commit: str) -> str:
+    deadline = time.monotonic() + GIT_DEADLINE_SECONDS
+    args = ("cat-file", "-e", f"{commit}^{{commit}}")
+    try:
+        with _git_child(repo_root, args, deadline) as process:
+            _finish_git(process, "cat-file", deadline)
+    except (OSError, ValueError) as error:
+        return (
+            f"commit {commit} recorded by the historical bundle is not in this repository, "
+            "or Git could not confirm it (wrong repository or shallow clone; --artifact "
+            f"selects one artifact of a shared ledger): {error}"
+        )
+    return ""
 
 
 def _validate_roots(
@@ -864,7 +907,7 @@ def _replay_one(
             replay_reason = replay_res.reason
             replay_steps = [step.to_dict() for step in replay_res.steps]
 
-    evaluator_id = _evaluator_of(historical_finding)
+    evaluator_id = _evaluator_of(historical_finding, registry)
     if not registry_has(registry, evaluator_id):
         if replay_outcome == CONFIRMED:
             return {
@@ -998,14 +1041,13 @@ def _replay_one(
             ),
         }
 
+    def of_evaluator(value: str) -> bool:
+        return value == evaluator_id or value.startswith(evaluator_id + ".")
+
     matched_findings = [
         f for f in eval_result.get("findings", []) if f.get("fingerprint") == fingerprint
     ]
-    relevant = [
-        c
-        for c in eval_result.get("checks", [])
-        if c["check_id"] == evaluator_id or c["check_id"].startswith(evaluator_id + ".")
-    ]
+    relevant = [c for c in eval_result.get("checks", []) if of_evaluator(c["check_id"])]
     original = [c for c in relevant if c["check_id"] == check_id]
 
     if replay_outcome == CONFIRMED or matched_findings:
@@ -1033,7 +1075,41 @@ def _replay_one(
             ),
         }
 
-    if original and all(c.get("status") == "VERIFIED" for c in relevant):
+    raised = [
+        f for f in eval_result.get("findings", []) if of_evaluator(str(f.get("check_id", "")))
+    ]
+    #: Findings the historical bundle holds besides this one, by fingerprint.
+    recorded = {
+        f.get("fingerprint"): str(f.get("id"))
+        for f in loaded_bundle.get("findings", [])
+        if f.get("fingerprint") and f.get("fingerprint") != fingerprint
+    }
+    unrecorded = [f for f in raised if f.get("fingerprint") not in recorded]
+    explained = {f.get("check_id") for f in raised if f.get("fingerprint") in recorded}
+    failed = [str(c["check_id"]) for c in relevant if c.get("status") == "FAILED"]
+    accounted = (
+        bool(original)
+        and all(c.get("status") in {"VERIFIED", "FAILED"} for c in relevant)
+        and not unrecorded
+        and all(failed_id in explained for failed_id in failed)
+    )
+
+    if accounted:
+        others = sorted({recorded[f.get("fingerprint")] for f in raised})
+        reason = f"scoped evaluator {evaluator_id} completed and did not re-raise this finding"
+        limitation = (
+            "re-verifies only the original finding's scoped check at this revision; "
+            "it does not establish the absence of other defects or regressions elsewhere"
+        )
+        if others:
+            listed = ", ".join(others)
+            reason += f"; it raised only findings the historical bundle records: {listed}"
+            state = (
+                f"the check {', '.join(failed)} still fails for {listed}"
+                if failed
+                else f"{listed} are still raised"
+            )
+            limitation = f"{state}; {limitation}"
         return {
             "revision": sha,
             "artifact": artifact,
@@ -1046,14 +1122,9 @@ def _replay_one(
             "replay_reason": replay_reason,
             "replay_steps": replay_steps,
             "evidence_bundle": evidence_bundle,
-            "reason": (
-                f"scoped evaluator {evaluator_id} completed with VERIFIED checks and did not "
-                "re-raise this finding"
-            ),
-            "limitation": (
-                "re-verifies only the original finding's scoped check at this revision; "
-                "it does not establish the absence of other defects or regressions elsewhere"
-            ),
+            "other_open_findings": others,
+            "reason": reason,
+            "limitation": limitation,
         }
 
     non_verified = [
@@ -1061,11 +1132,23 @@ def _replay_one(
         for c in relevant
         if c.get("status") != "VERIFIED"
     ]
-    detail = (
-        ", ".join(non_verified)
-        if non_verified
-        else f"original check {check_id!r} was not emitted by {evaluator_id!r}"
+    if not original:
+        non_verified.append(f"original check {check_id!r} was not emitted by {evaluator_id!r}")
+    non_verified += [
+        f"finding not recorded in the historical bundle: {f.get('rule') or f.get('title')} "
+        f"at {f.get('location') or 'no recorded location'}"
+        for f in unrecorded
+    ]
+    detail = ", ".join(non_verified)
+    limitation = (
+        "absence of a finding when the original check did not reach VERIFIED is not "
+        "evidence that the defect remains fixed"
     )
+    if unrecorded:
+        limitation = (
+            "a finding the historical bundle does not record may be the same defect in a "
+            "new form, so regression status is undetermined for this revision"
+        )
     return {
         "revision": sha,
         "artifact": artifact,
@@ -1078,11 +1161,8 @@ def _replay_one(
         "replay_reason": replay_reason,
         "replay_steps": replay_steps,
         "evidence_bundle": evidence_bundle,
-        "reason": f"scoped re-evaluation did not reach VERIFIED for {check_id}: {detail}",
-        "limitation": (
-            "absence of a finding when the original check did not reach VERIFIED is not "
-            "evidence that the defect remains fixed"
-        ),
+        "reason": f"scoped re-evaluation cannot show that {check_id} still holds: {detail}",
+        "limitation": limitation,
     }
 
 
