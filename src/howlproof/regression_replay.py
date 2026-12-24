@@ -31,7 +31,15 @@ from howlproof import target as target_limits
 from howlproof.config import ProofConfig, default_config, find_config, read_config
 from howlproof.engine import EvaluationError, evaluate
 from howlproof.evaluators import build_registry
-from howlproof.evidence import AUTHORITY, Bundle, BundleError, new_run_id, redact, scrub
+from howlproof.evidence import (
+    AUTHORITY,
+    REDACTION_MARKER,
+    Bundle,
+    BundleError,
+    new_run_id,
+    redact,
+    scrub,
+)
 from howlproof.ledger import LEDGER_NAME, Ledger
 from howlproof.model import EXIT_CODES, FindingState, Verdict
 from howlproof.process import stop
@@ -249,6 +257,7 @@ def replay_fixed(
                             record.error
                             or unprepared
                             or unbound
+                            or _redacted_contract(loaded_bundle, explicit_config)
                             or _unseen_location(
                                 historical_finding or {},
                                 record,
@@ -275,6 +284,8 @@ def replay_fixed(
                             explicit_config=explicit_config,
                             allow_network=allow_network,
                             registry=active_registry,
+                            ledger_root=resolved_ledger,
+                            repo_root=resolved_repo,
                         )
                         item.setdefault("other_open_findings", [])
                         results.append(item)
@@ -442,6 +453,31 @@ def _unseen_item(
     }
 
 
+def _redacted_contract(
+    loaded_bundle: dict[str, Any] | None, explicit_config: ProofConfig | None
+) -> str:
+    """Why the recorded contract cannot be run, or an empty string.
+
+    A check run with a redacted credential can pass only because every request is refused.
+    """
+    if explicit_config is not None or loaded_bundle is None:
+        return ""
+    pending: list[Any] = [loaded_bundle.get("config")]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str) and REDACTION_MARKER in value:
+            return (
+                "the contract recorded in the historical bundle had credential values "
+                "redacted, so it cannot be run as recorded; pass the contract with --config"
+            )
+    return ""
+
+
 def _unbound_reason(repo_root: Path, loaded_bundle: dict[str, Any], cache: dict[str, str]) -> str:
     """Why the bundle's finding cannot be tied to this repository, or an empty string."""
     target = loaded_bundle.get("target")
@@ -514,7 +550,47 @@ def _validate_roots(
             "output_root must be strictly separate from repo_root "
             "(equal, nested, or parent overlap is refused)"
         )
+    for root in _repository_roots(resolved_repo):
+        if _paths_overlap(resolved_output, root):
+            raise ValueError(
+                "output_root must be strictly separate from the work tree and Git directory "
+                f"of the repository that holds repo_root: {root}"
+            )
     return resolved_ledger, resolved_repo, resolved_output
+
+
+def _repository_roots(repo_root: Path) -> list[Path]:
+    """The work tree and Git directories of the repository holding repo_root.
+
+    Raises ValueError when Git cannot report all of them, so no output is written without
+    knowing where the repository lies.
+    """
+    deadline = time.monotonic() + GIT_DEADLINE_SECONDS
+
+    def ask(option: str) -> str:
+        args = ("rev-parse", option)
+        with _git_child(repo_root, args, deadline) as process:
+            assert process.stdout is not None
+            output = process.stdout.read(_COPY_CHUNK)
+            _finish_git(process, "rev-parse", deadline)
+        return os.fsdecode(output.removesuffix(b"\n"))
+
+    try:
+        # A bare repository, or a path inside a Git directory, has no top level to show.
+        in_work_tree = ask("--is-inside-work-tree") == "true"
+        names = [ask("--absolute-git-dir"), ask("--git-common-dir")]
+        if in_work_tree:
+            names.append(ask("--show-toplevel"))
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            f"Git could not report the repository that holds repo_root {repo_root}: {error}"
+        ) from error
+    # --git-common-dir may be relative to the directory Git ran in.
+    roots = [(repo_root / name).resolve() for name in names]
+    # Inside a .git directory the work tree beside it is not reported.
+    if not in_work_tree:
+        roots += [root.parent for root in roots if root.name == ".git"]
+    return roots
 
 
 def _reject_symlink_path(path: Path, label: str) -> None:
@@ -836,6 +912,128 @@ def _location_path(finding: dict[str, Any]) -> str:
     return PurePosixPath(raw).as_posix() if raw else ""
 
 
+def _finding_file(finding: dict[str, Any]) -> str:
+    """The file a finding names, or an empty string when it names none, such as a URL path."""
+    location = _location_path(finding)
+    if location.startswith("/"):
+        # An HTTP check's location is a URL path. The browser check joins its app_root and
+        # page, which starts with a slash when app_root is empty.
+        if not str(finding.get("check_id", "")).startswith("web.dom_injection"):
+            return ""
+        location = location.lstrip("/")
+    return posixpath.normpath(location) if location else ""
+
+
+def _unread_reason(
+    *,
+    finding: dict[str, Any],
+    entry: dict[str, Any],
+    loaded_bundle: dict[str, Any],
+    ledger_root: Path,
+    repo_root: Path,
+    revision_dir: Path,
+    files_read: dict[str, dict[str, bool]],
+) -> str:
+    """Why a passing re-evaluation says nothing about the finding's file, or an empty string."""
+    path = _finding_file(finding)
+    if not path:
+        return ""
+    if not (revision_dir / path).is_file():
+        unproven = _unproven_removal(path, entry, loaded_bundle, ledger_root, repo_root)
+        if not unproven:
+            return ""
+        return (
+            f"the finding's file {path!r} is gone at this revision and a moved defect cannot "
+            f"be excluded: {unproven}"
+        )
+    read = files_read.get(path)
+    if read is None:
+        # An evaluator that reads nothing through Target shows in its own way what it reached.
+        return f"the check did not read the finding's file {path!r}" if files_read else ""
+    problems = []
+    if not read["whole"]:
+        problems.append("was cut at the check's read limit")
+    if read["nul"]:
+        problems.append("holds a NUL byte, as binary or UTF-16 content does")
+    if not problems:
+        return ""
+    return f"the finding's file {path!r} {' and '.join(problems)}, so the check did not see it all"
+
+
+def _unproven_removal(
+    path: str,
+    entry: dict[str, Any],
+    loaded_bundle: dict[str, Any],
+    ledger_root: Path,
+    repo_root: Path,
+) -> str:
+    """Why the verified fix is not shown to have removed the file, or an empty string."""
+    history = entry.get("history")
+    runs = [
+        str(event.get("run_id", ""))
+        for event in (history if isinstance(history, list) else [])
+        if isinstance(event, dict) and event.get("state") == FindingState.VERIFIED_FIXED.value
+    ]
+    run_id = runs[-1] if runs else ""
+    if run_id in {"", ".", ".."} or Path(run_id).name != run_id:
+        return "the ledger names no usable verification run"
+    directory = ledger_root / run_id
+    if directory.is_symlink():
+        return f"the verification bundle {run_id} cannot be used: it is a symlink"
+    try:
+        verified = Bundle.load(directory)
+    except (OSError, ValueError) as error:
+        return f"the verification bundle {run_id} cannot be used: {error}"
+    target = verified.get("target")
+    if not isinstance(target, dict) or target.get("is_git") is not True:
+        return "the fix was not verified in a Git work tree"
+    if target.get("dirty") is not False:
+        return "the fix was verified with uncommitted changes"
+    commit = target.get("commit")
+    if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
+        return "the verification bundle records no commit"
+    missing = _missing_commit_reason(repo_root, commit)
+    if missing:
+        return f"the commit that verified the fix cannot be read: {missing}"
+    try:
+        if _commit_holds(repo_root, commit, path):
+            return "the commit that verified the fix still holds it"
+        # A path that was never there, such as one relative to an evaluated subdirectory,
+        # is absent from every commit and shows nothing about what the fix did.
+        found = loaded_bundle["target"]["commit"]
+        deadline = time.monotonic() + GIT_DEADLINE_SECONDS
+        if not _tree_entry(repo_root, found, path, deadline).startswith(b"100"):
+            return "the commit that recorded the finding does not hold it as a file either"
+    except (OSError, ValueError) as error:
+        return f"Git could not confirm that the fix removed it: {error}"
+    return ""
+
+
+def _commit_holds(repo_root: Path, commit: str, path: str) -> bool:
+    """Whether commit holds path. Raises unless Git shows clearly that it does or does not."""
+    deadline = time.monotonic() + GIT_DEADLINE_SECONDS
+    args = ("cat-file", "-e", f"{commit}:{path}")
+    try:
+        with _git_child(repo_root, args, deadline) as process:
+            _finish_git(process, "cat-file", deadline)
+    except ValueError:
+        # cat-file also fails for other reasons; only an empty listing shows absence.
+        if _tree_entry(repo_root, commit, path, deadline):
+            raise
+        return False
+    return True
+
+
+def _tree_entry(repo_root: Path, commit: str, path: str, deadline: float) -> bytes:
+    """The ls-tree row of path in commit; empty only when the commit does not hold it."""
+    args = ("--literal-pathspecs", "ls-tree", "-z", "--full-tree", commit, "--", path)
+    with _git_child(repo_root, args, deadline) as process:
+        assert process.stdout is not None
+        output = process.stdout.read(_COPY_CHUNK)
+        _finish_git(process, "ls-tree", deadline)
+    return output
+
+
 def _locate_historical_bundle(
     ledger_root: Path, entry: dict[str, Any]
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None, str]:
@@ -1010,6 +1208,8 @@ def _replay_one(
     explicit_config: ProofConfig | None,
     allow_network: bool,
     registry: Registry,
+    ledger_root: Path,
+    repo_root: Path,
 ) -> dict[str, Any]:
     artifact = str(entry["artifact"])
     finding_id = str(entry["id"])
@@ -1245,6 +1445,40 @@ def _replay_one(
         and not unrecorded
         and all(failed_id in explained for failed_id in failed)
     )
+
+    # Asked only where the verdict would be STILL_FIXED, so it can never hide a regression.
+    unread = (
+        _unread_reason(
+            finding=historical_finding,
+            entry=entry,
+            loaded_bundle=loaded_bundle,
+            ledger_root=ledger_root,
+            repo_root=repo_root,
+            revision_dir=revision_dir,
+            files_read=eval_result.get("files_read") or {},
+        )
+        if accounted
+        else ""
+    )
+    if unread:
+        return {
+            "revision": sha,
+            "artifact": artifact,
+            "finding_id": finding_id,
+            "fingerprint": fingerprint,
+            "check_id": check_id,
+            "historical_bundle": historical_bundle_path,
+            "status": STATUS_INCONCLUSIVE,
+            "replay_outcome": replay_outcome,
+            "replay_reason": replay_reason,
+            "replay_steps": replay_steps,
+            "evidence_bundle": evidence_bundle,
+            "reason": unread,
+            "limitation": (
+                "a check that did not see the finding's file cannot establish that the "
+                "defect remains fixed"
+            ),
+        }
 
     if accounted:
         others = sorted({recorded[f.get("fingerprint")] for f in raised})

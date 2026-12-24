@@ -276,7 +276,15 @@ howlproof replay-fixed \
 - `--output-root` must be strictly separate from `--ledger` and `--repo`
   (equal, nested, parent-overlapping, or symlinked roots are refused with exit
   `2`). A symlink directly under the filesystem root, such as `/home` on Fedora
-  Atomic, is allowed; any other symlink in these paths is refused.
+  Atomic, is allowed; any other symlink in these paths is refused. When `--repo`
+  lies inside a repository, `--output-root` must also be separate from that
+  repository's work tree and Git directories. If Git cannot report them, or finds
+  no repository at `--repo`, the run is refused with exit `2`. When `--repo` is
+  itself a Git directory, a work tree is known only if that directory is, or lies
+  in, one named `.git`.
+- A ledger in which an artifact, its `findings` or a finding is not an object, or
+  whose artifacts hold text that cannot be written as UTF-8, is refused with exit
+  `2` before anything is replayed. Other commands refuse it too.
 - A ledger is tied to the repository: the commit recorded in the historical
   bundle's `target.json` must exist in `--repo`. Otherwise the item is
   `INCONCLUSIVE`, nothing is replayed or evaluated for it, and the reason says
@@ -292,7 +300,8 @@ howlproof replay-fixed \
   ids are listed in `other_open_findings` and in the reason; a check that is
   `FAILED` still fails for them, and `limitation` says so. A finding that the
   bundle does not record may be the same defect in a new form, so the item is
-  `INCONCLUSIVE` and the reason names its rule and location.
+  `INCONCLUSIVE` and the reason names its rule and location. `STILL_FIXED` also
+  requires that the check saw the finding's file, as described further below.
 - Fingerprints ignore line numbers, so a second instance of a recorded finding
   with the same rule, file and summary is not told apart from the first. A
   reproduction only matches what it recorded: some, such as the text match of
@@ -326,8 +335,26 @@ howlproof replay-fixed \
   copy, or when the evaluation reports that it saw a Git work tree. The same
   applies to a build output that the contract adds with `include_ignored`, when
   Git does not hold it at that revision, and to a file in a directory that
-  HowlProof skips (such as `node_modules`) unless the contract adds it. Any other
-  file that no longer exists is left to the evaluator.
+  HowlProof skips (such as `node_modules`) unless the contract adds it.
+- Without `--config` the contract recorded in the historical bundle is used. If
+  that contains a redacted value, the item is `INCONCLUSIVE` and nothing is
+  replayed or evaluated for it; pass the contract with `--config`. A seed header
+  named like a credential (such as `Authorization`) is redacted in the bundle, so
+  such a replay needs `--config`.
+- An item that would be `STILL_FIXED` is `INCONCLUSIVE` instead when:
+  - the check read files of the revision, but not the finding's file (for example,
+    the contract's sources leave it out);
+  - the finding's file was cut at the check's read limit, or holds a NUL byte, as
+    binary and UTF-16 files do;
+  - the finding's file is gone, including when a directory has taken its place,
+    unless the fix removed it. That needs an intact verification bundle in the
+    ledger directory, made in a Git work tree with no uncommitted changes, whose
+    commit is in `--repo` and does not hold the file, while the commit recorded
+    with the finding does.
+- These rules never change a `REGRESSED` item. A URL path, as in an HTTP check's
+  finding, is not treated as a file.
+- A defect that moved to another file while the old file stays is not followed.
+  Which files bandit chooses to analyse is not checked.
 - Fresh evidence bundles are written under
   `<output-root>/<run-id>/<sha[:12]>/<finding-id>/`, and the advisory summary
   is written atomically to `<output-root>/<run-id>/replay-report.json` with

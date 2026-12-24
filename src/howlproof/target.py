@@ -141,6 +141,9 @@ class Target:
     oversized: list[str] = field(default_factory=list)
     include_ignored: list[str] = field(default_factory=list)
     digest_after: str = ""
+    #: What was read through this handle: per file, whether every read returned all of it
+    #: ("whole") and whether it holds a NUL byte ("nul"), as binary or UTF-16 content does.
+    reads: dict[str, dict[str, bool]] = field(default_factory=dict)
 
     # -- construction -----------------------------------------------------
 
@@ -241,10 +244,20 @@ class Target:
 
     def read_text(self, relative: str, limit: int = 4_000_000) -> str:
         path = self._resolve(relative)
-        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+        content = path.read_text(encoding="utf-8", errors="replace")
+        self._record_read(path, whole=len(content) <= limit, nul="\0" in content)
+        return content[:limit]
 
     def read_bytes(self, relative: str, limit: int = 4_000_000) -> bytes:
-        return self._resolve(relative).read_bytes()[:limit]
+        path = self._resolve(relative)
+        content = path.read_bytes()
+        self._record_read(path, whole=len(content) <= limit, nul=b"\0" in content)
+        return content[:limit]
+
+    def _record_read(self, path: Path, *, whole: bool, nul: bool) -> None:
+        name = path.relative_to(self.workspace).as_posix()
+        before = self.reads.get(name, {"whole": True, "nul": False})
+        self.reads[name] = {"whole": before["whole"] and whole, "nul": before["nul"] or nul}
 
     def iter_files(self, *suffixes: str) -> Iterator[str]:
         for name in self.names:

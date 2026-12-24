@@ -792,7 +792,11 @@ def test_replay_fixed_bad_revision_does_not_abort_run(tmp_path, capsys, unsafe):
 
 
 def _fake_git(
-    tmp_path: Path, monkeypatch, cat_file_script: str, rev_parse_script: str = ":"
+    tmp_path: Path,
+    monkeypatch,
+    cat_file_script: str,
+    rev_parse_script: str = ":",
+    other: str = "",
 ) -> None:
     real = shutil.which("git")
     assert real is not None
@@ -804,6 +808,7 @@ def _fake_git(
         'case " $* " in\n'
         f'*" cat-file "*) {cat_file_script} ;;\n'
         f'*" rev-parse --verify "*) {rev_parse_script} ;;\n'
+        f"{other}"
         "esac\n"
         f'exec "{real}" "$@"\n',
         encoding="utf-8",
@@ -1454,6 +1459,438 @@ def _replay_cli(
     code = main([*args, "--output-root", str(tmp_path / "replay-out"), "--json"])
     captured = capsys.readouterr()
     return code, json.loads(captured.out)
+
+
+def _commit_all(repo: Path, message: str = "step") -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "--allow-empty", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+#: The recorded defect on another event attribute, which the recorded step does not match.
+_MOVED_HANDLER = _HANDLER.replace("onclick", "onchange")
+
+
+@pytest.mark.parametrize(
+    ("view", "narrow", "expected"),
+    [
+        (_ESCAPER + _BOUND, False, (0, "STILL_FIXED")),
+        (_ESCAPER + _BOUND, True, (40, "INCONCLUSIVE")),
+        # The defect is there: a contract that reads view.js finds it, a narrowed one cannot.
+        (_ESCAPER + _MOVED_HANDLER, False, (40, "INCONCLUSIVE")),
+        (_ESCAPER + _MOVED_HANDLER, True, (40, "INCONCLUSIVE")),
+        # The recorded step still reads view.js, so a returned defect stays REGRESSED.
+        (_ESCAPER + _HANDLER, True, (30, "REGRESSED")),
+    ],
+)
+def test_replay_fixed_contract_that_skips_the_file_is_inconclusive(
+    tmp_path, capsys, view, narrow, expected
+):
+    fixture = _markup_fixture(tmp_path, capsys)
+    (fixture["repo"] / "other.js").write_text(_ESCAPER + _BOUND, encoding="utf-8")
+    (fixture["repo"] / "view.js").write_text(view, encoding="utf-8")
+    revision = _commit_all(fixture["repo"])
+    contract = (fixture["repo"] / "howlproof.yaml").read_text(encoding="utf-8")
+    if narrow:
+        contract = contract.replace("'*.js'", "other.js")
+    (tmp_path / "contract.yaml").write_text(contract, encoding="utf-8")
+
+    code, report = _replay_cli(
+        fixture, tmp_path, capsys, revision, config=tmp_path / "contract.yaml"
+    )
+    [item] = report["results"]
+    assert (code, item["status"]) == expected
+    if narrow and item["status"] == "INCONCLUSIVE":
+        assert item["replay_outcome"] == "NOT_REPRODUCED"
+        assert "did not read the finding's file 'view.js'" in item["reason"]
+    elif item["status"] == "INCONCLUSIVE":
+        assert "markup.escaper_context_mismatch at view.js:2" in item["reason"]
+
+
+_DEFECT = f'TOKEN_VALUE = "{_synthetic_token()}"\n'
+
+
+@pytest.mark.parametrize(
+    ("content", "expected", "reason"),
+    [
+        (b"TOKEN_VALUE = None\n", (0, "STILL_FIXED"), ""),
+        # Each of these still holds the credential where neither the check nor the step sees it.
+        # The first is past read_text's 4,000,000 characters, not only the scan's 2,000,000.
+        (b"# pad\n" * 700_000 + _DEFECT.encode(), (40, "INCONCLUSIVE"), "was cut"),
+        (b"X = 1\n" + _DEFECT.encode("utf-16-le"), (40, "INCONCLUSIVE"), "NUL byte"),
+        (_DEFECT.encode("utf-16"), (40, "INCONCLUSIVE"), "NUL byte"),
+    ],
+    ids=["clean", "cut", "nul", "utf-16"],
+)
+def test_replay_fixed_file_read_in_part_is_inconclusive(
+    tmp_path, capsys, content, expected, reason
+):
+    fixture = _build_three_commit_fixture(tmp_path)
+    (fixture["repo"] / "app.py").write_bytes(content)
+    revision = _commit_all(fixture["repo"])
+    capsys.readouterr()
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    [item] = report["results"]
+    assert (code, item["status"]) == expected
+    assert item["replay_outcome"] == "NOT_REPRODUCED"
+    assert reason in item["reason"]
+
+
+def test_replay_fixed_cut_file_still_matched_by_the_recorded_step_is_regressed(tmp_path, capsys):
+    fixture = _build_three_commit_fixture(tmp_path)
+    padding = "# pad\n" * 350_000
+    defect = f'TOKEN_VALUE = "{_synthetic_token()}"\n'
+    (fixture["repo"] / "app.py").write_text(padding + defect, encoding="utf-8")
+    revision = _commit_all(fixture["repo"])
+    capsys.readouterr()
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert (code, report["results"][0]["status"]) == (30, "REGRESSED")
+
+
+@pytest.mark.parametrize("case", ["case-renamed", "moved", "directory", "deleted-later"])
+def test_replay_fixed_file_that_is_gone_is_inconclusive(tmp_path, capsys, case):
+    fixture = _build_three_commit_fixture(tmp_path)
+    repo = fixture["repo"]
+    app = repo / "app.py"
+    # HEAD holds the credential again. All but the last case keep it, where the scan cannot see.
+    assert _synthetic_token() in app.read_text(encoding="utf-8")
+    if case == "case-renamed":
+        app.rename(repo / "app.PY")
+    elif case == "moved":
+        (repo / "lib").mkdir()
+        app.rename(repo / "lib" / "settings.bin")
+    elif case == "directory":
+        held = app.rename(repo / "held")
+        app.mkdir()
+        held.rename(app / "settings.bin")
+    else:
+        app.unlink()
+    revision = _commit_all(repo)
+    capsys.readouterr()
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    [item] = report["results"]
+    assert (code, item["status"]) == (40, "INCONCLUSIVE")
+    assert item["replay_outcome"] == "NOT_REPRODUCED"
+    assert "'app.py' is gone" in item["reason"]
+    assert "moved defect cannot be excluded" in item["reason"]
+
+
+def _deleted_fix_fixture(
+    tmp_path: Path, capsys: Any, *, dirty: bool = False, plain: bool = False
+) -> dict[str, Any]:
+    """A finding whose verified fix removed the file.
+
+    ``plain`` verifies the fix in a copy of the work tree that is not a Git work tree.
+    """
+    repo, _ = _plain_repo(
+        tmp_path,
+        {
+            "howlproof.yaml": "schema_version: 1\nartifact: gone\nprofiles: [secrets.scan]\n",
+            "app.py": f'TOKEN_VALUE = "{_synthetic_token()}"\n',
+        },
+    )
+    ledger = tmp_path / "historical-ledger"
+    main(["evaluate", str(repo), "--evidence-root", str(ledger), "--json"])
+    evaluated = json.loads(capsys.readouterr().out)
+    [finding] = evaluated["findings"]
+    (repo / "app.py").unlink()
+    fixed = _commit_all(repo, "delete")
+    if dirty:
+        (repo / "note.txt").write_text("uncommitted\n", encoding="utf-8")
+    checked = repo
+    if plain:
+        checked = tmp_path / "plain-copy"
+        shutil.copytree(repo, checked, ignore=shutil.ignore_patterns(".git"))
+    arguments = ["--bundle", evaluated["path"], "--target", str(checked)]
+    assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
+    capsys.readouterr()
+    return {"repo": repo, "ledger": ledger, "fixed": fixed, "found_bundle": evaluated["path"]}
+
+
+def _verification_bundle(fixture: dict[str, Any]) -> Path:
+    [bundle] = [
+        path
+        for path in fixture["ledger"].glob("hp-*")
+        if path.resolve() != Path(fixture["found_bundle"]).resolve()
+    ]
+    return bundle
+
+
+def test_replay_fixed_file_removed_by_the_fix_stays_fixed(tmp_path, capsys):
+    fixture = _deleted_fix_fixture(tmp_path, capsys)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["fixed"])
+    assert (code, report["results"][0]["status"]) == (0, "STILL_FIXED")
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("missing", "cannot be used"),
+        ("damaged", "cannot be used"),
+        ("symlink", "it is a symlink"),
+        ("no-run", "no usable verification run"),
+        ("non-git", "not verified in a Git work tree"),
+        ("dirty", "uncommitted changes"),
+        ("commit-absent", "not in this repository"),
+        ("git-fails", "Git could not"),
+    ],
+)
+def test_replay_fixed_unproven_removal_is_inconclusive(tmp_path, capsys, monkeypatch, case, reason):
+    fixture = _deleted_fix_fixture(tmp_path, capsys, dirty=case == "dirty", plain=case == "non-git")
+    revision = fixture["fixed"]
+    bundle = _verification_bundle(fixture)
+    if case == "missing":
+        shutil.rmtree(bundle)
+    elif case == "symlink":
+        moved = bundle.rename(tmp_path / "elsewhere")
+        bundle.symlink_to(moved)
+    elif case == "no-run":
+        path = fixture["ledger"] / "ledger.json"
+        document = json.loads(path.read_text(encoding="utf-8"))
+        [record] = document["artifacts"]["gone"]["findings"].values()
+        record["history"][-1]["run_id"] = ".."
+        path.write_text(json.dumps(document), encoding="utf-8")
+    elif case == "damaged":
+        (bundle / "result.md").write_text("edited\n", encoding="utf-8")
+    elif case == "commit-absent":
+        # The same history up to the finding, without the commit that verified the fix.
+        _git(fixture["repo"], "reset", "--hard", "HEAD~1")
+        _git(fixture["repo"], "rm", "-q", "app.py")
+        _git(fixture["repo"], "commit", "-m", "another removal")
+        revision = _git(fixture["repo"], "rev-parse", "HEAD")
+        _git(fixture["repo"], "reflog", "expire", "--expire=now", "--all")
+        _git(fixture["repo"], "gc", "--prune=now", "--quiet")
+    elif case == "git-fails":
+
+        def broken(*_args: Any) -> bytes:
+            raise ValueError("git ls-tree exited with status 128")
+
+        # cat-file fails for the absent path, and the listing that would explain it fails too.
+        monkeypatch.setattr(rr, "_tree_entry", broken)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    [item] = report["results"]
+    assert (code, item["status"]) == (40, "INCONCLUSIVE")
+    assert reason in item["reason"]
+    assert "moved defect cannot be excluded" in item["reason"]
+
+
+@pytest.mark.parametrize("source", ["reproduction", "evaluator"])
+def test_replay_fixed_confirmed_defect_with_its_file_gone_is_regressed(
+    tmp_path, capsys, monkeypatch, source
+):
+    from howlproof.reproduce import CONFIRMED, ReplayResult
+
+    fixture = _build_three_commit_fixture(tmp_path)
+    (fixture["repo"] / "app.py").unlink()
+    revision = _commit_all(fixture["repo"])
+    capsys.readouterr()
+    if source == "reproduction":
+        confirmed = ReplayResult(CONFIRMED, "still served", [])
+        monkeypatch.setattr(rr, "replay", lambda *_args: confirmed)
+    else:
+        real_evaluate = rr.evaluate
+
+        def raised_again(**kwargs: Any) -> dict[str, Any]:
+            result = real_evaluate(**kwargs)
+            result["findings"] = [{"fingerprint": fixture["fingerprint"]}]
+            return result
+
+        monkeypatch.setattr(rr, "evaluate", raised_again)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision)
+    assert (code, report["results"][0]["status"]) == (30, "REGRESSED")
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [("app.py", True), ("lib", True), ("lib/a.txt", True), ("gone.py", False), ("app.py/x", False)],
+)
+def test_replay_fixed_commit_holds_a_path(tmp_path, path, expected):
+    repo, _ = _plain_repo(tmp_path, {"app.py": "x = 1\n"})
+    (repo / "lib").mkdir()
+    (repo / "lib" / "a.txt").write_text("a\n", encoding="utf-8")
+
+    assert rr._commit_holds(repo, _commit_all(repo), path) is expected
+
+
+@pytest.mark.parametrize("case", ["submodule", "unknown-commit"])
+def test_replay_fixed_cat_file_failing_for_another_reason_is_not_absence(tmp_path, case):
+    repo, sha = _plain_repo(tmp_path, {"app.py": "x = 1\n"})
+    if case == "submodule":
+        # The tree lists the path, but the object it names is not in this repository.
+        _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},vendor")
+        _git(repo, "commit", "-m", "submodule")
+        sha = _git(repo, "rev-parse", "HEAD")
+    else:
+        sha = "2" * 40
+
+    with pytest.raises(ValueError, match="git "):
+        rr._commit_holds(repo, sha, "vendor")
+
+
+def test_replay_fixed_path_the_repository_never_held_is_inconclusive(tmp_path, capsys):
+    """An evaluation of a subdirectory records paths that do not resolve at the top."""
+    repo = tmp_path / "plain-repo"
+    (repo / "sub").mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    (repo / "sub" / "app.py").write_text(f'TOKEN_VALUE = "{_synthetic_token()}"\n')
+    _commit_all(repo)
+    ledger = tmp_path / "historical-ledger"
+    scan = ["--profile", "secrets.scan", "--evidence-root", str(ledger), "--json"]
+    main(["evaluate", str(repo / "sub"), *scan])
+    evaluated = json.loads(capsys.readouterr().out)
+    [finding] = evaluated["findings"]
+    (repo / "sub" / "app.py").write_text("TOKEN_VALUE = None\n")
+    revision = _commit_all(repo)
+    arguments = ["--bundle", evaluated["path"], "--target", str(repo / "sub")]
+    assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
+    capsys.readouterr()
+
+    code, report = _replay_cli({"repo": repo, "ledger": ledger}, tmp_path, capsys, revision)
+    assert (code, report["results"][0]["status"]) == (40, "INCONCLUSIVE")
+
+
+@pytest.mark.parametrize(
+    ("location", "check_id", "expected"),
+    [
+        ("./app.py:3", "secrets.scan", "app.py"),
+        ("/api/items", "security.authority", ""),
+        ("/index.html", "web.dom_injection", "index.html"),
+        ("", "secrets.scan", ""),
+    ],
+)
+def test_replay_fixed_tells_url_paths_from_files(location, check_id, expected):
+    assert rr._finding_file({"location": location, "check_id": check_id}) == expected
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_replay_fixed_redacted_recorded_contract_needs_config(
+    tmp_path, capsys, monkeypatch, explicit
+):
+    repo = tmp_path / "plain-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    contract = (
+        "schema_version: 1\nartifact: redacted\nprofiles: [secrets.scan]\n"
+        "exclusions:\n  - check: deps.audit\n"
+        f"    reason: offline fixture, not using {_synthetic_token()}\n"
+        f"    expires: {(date.today() + timedelta(days=30)).isoformat()}\n"
+    )
+    (tmp_path / "contract.yaml").write_text(contract, encoding="utf-8")
+    (repo / "app.py").write_text(f'TOKEN_VALUE = "{_synthetic_token()}"\n')
+    _commit_all(repo)
+    ledger = tmp_path / "historical-ledger"
+    options = ["--config", str(tmp_path / "contract.yaml")]
+    main(["evaluate", str(repo), *options, "--evidence-root", str(ledger), "--json"])
+    evaluated = json.loads(capsys.readouterr().out)
+    [finding] = evaluated["findings"]
+    (repo / "app.py").write_text("TOKEN_VALUE = None\n")
+    revision = _commit_all(repo)
+    arguments = ["--bundle", evaluated["path"], "--target", str(repo), *options]
+    assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
+    capsys.readouterr()
+    fixture = {"repo": repo, "ledger": ledger}
+    if not explicit:
+
+        def never(*_args: Any, **_kwargs: Any) -> None:
+            raise AssertionError("nothing may be replayed with a redacted contract")
+
+        monkeypatch.setattr(rr, "replay", never)
+        monkeypatch.setattr(rr, "evaluate", never)
+
+    config = tmp_path / "contract.yaml" if explicit else None
+    code, report = _replay_cli(fixture, tmp_path, capsys, revision, config=config)
+    [item] = report["results"]
+    if explicit:
+        assert (code, item["status"]) == (0, "STILL_FIXED")
+    else:
+        assert (code, item["status"]) == (40, "INCONCLUSIVE")
+        assert "--config" in item["reason"]
+        assert item["evidence_bundle"] is None
+
+
+@pytest.mark.parametrize("case", ["work-tree", "git-dir", "inside-git-dir", "common-dir"])
+def test_replay_fixed_refuses_output_inside_the_enclosing_repository(tmp_path, capsys, case):
+    repo, sha = _plain_repo(tmp_path, {"ok.txt": "ok\n"})
+    (repo / "sub").mkdir()
+    ledger = tmp_path / "empty-ledger"
+    ledger.mkdir()
+    selected, output = repo / "sub", repo / "replay-out"
+    if case == "git-dir":
+        output = repo / ".git" / "replay-out"
+    elif case == "inside-git-dir":
+        selected, output = repo / ".git", repo / "replay-out"
+    elif case == "common-dir":
+        selected = tmp_path / "linked"
+        _git(repo, "worktree", "add", "-q", str(selected))
+        output = repo / ".git" / "replay-out"
+    args = ["replay-fixed", "--ledger", str(ledger), "--repo", str(selected), "--revision", sha]
+
+    assert main([*args, "--output-root", str(output), "--json"]) == 2
+    assert "output_root" in json.loads(capsys.readouterr().err)["error"]
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--is-inside-work-tree", "--absolute-git-dir", "--git-common-dir", "--show-toplevel"],
+)
+def test_replay_fixed_refuses_when_the_repository_cannot_be_located(
+    tmp_path, capsys, monkeypatch, option
+):
+    repo, sha = _plain_repo(tmp_path, {"ok.txt": "ok\n"})
+    (repo / "sub").mkdir()
+    ledger = tmp_path / "empty-ledger"
+    ledger.mkdir()
+    # Resolving the revision still works; only this one question about the repository fails.
+    _fake_git(tmp_path, monkeypatch, ":", other=f'*" rev-parse {option} "*) exit 128 ;;\n')
+    output = repo / "replay-out"
+    args = ["replay-fixed", "--ledger", str(ledger), "--repo", str(repo / "sub")]
+
+    assert main([*args, "--revision", sha, "--output-root", str(output), "--json"]) == 2
+    assert "could not report" in json.loads(capsys.readouterr().err)["error"]
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("case", ["subdirectory", "bare"])
+def test_replay_fixed_accepts_output_outside_the_repository(tmp_path, capsys, case):
+    repo, sha = _plain_repo(tmp_path, {"ok.txt": "ok\n"})
+    (repo / "sub").mkdir()
+    selected = repo / "sub"
+    if case == "bare":
+        selected = tmp_path / "bare.git"
+        _git(repo, "clone", "-q", "--bare", str(repo), str(selected))
+    ledger = tmp_path / "empty-ledger"
+    ledger.mkdir()
+
+    code, report = _replay_cli({"repo": selected, "ledger": ledger}, tmp_path, capsys, sha)
+    assert code == 40
+    assert report["results"] == []
+
+
+@pytest.mark.parametrize(
+    "artifacts",
+    [{"x": []}, {"x": {"findings": {"f": "text"}}}, {"x": {"findings": {"f": {"id": "\udcff"}}}}],
+)
+def test_replay_fixed_damaged_ledger_exits_2_before_replaying(tmp_path, capsys, artifacts):
+    repo, sha = _plain_repo(tmp_path, {"ok.txt": "ok\n"})
+    ledger = tmp_path / "damaged-ledger"
+    ledger.mkdir()
+    document = {"schema": "howlproof.ledger/v1", "artifacts": artifacts}
+    (ledger / "ledger.json").write_text(json.dumps(document), encoding="utf-8")
+    output = tmp_path / "replay-out"
+    args = ["replay-fixed", "--ledger", str(ledger), "--repo", str(repo), "--revision", sha]
+
+    assert main([*args, "--output-root", str(output), "--json"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "'x'" in json.loads(captured.err)["error"]
+    assert not output.exists()
 
 
 def test_workflow_replay_fixed_static_validation():

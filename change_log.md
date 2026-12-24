@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Report `STILL_FIXED` from `howlproof replay-fixed` only when the check saw the
+finding's file. A file the check did not read, read only in part, or that holds a
+NUL byte is `INCONCLUSIVE`, and so is a file that is gone unless the verified fix
+removed it. A recorded contract with redacted values now needs `--config`.
+`--output-root` inside the work tree or Git directory that holds `--repo`, and a
+badly shaped ledger, are refused with exit `2`. The result of `evaluate` gains
+`files_read`, which is not written to the evidence bundle.
+
 Replay HowlBoard's recorded fixes on schedule. The `replay-recorded` job runs
 `scripts/replay_recorded.py`, which replays `HP-SEC-0006` and `HP-SEC-0007` at a
 defective and a fixed revision, and replays current `main` only when those

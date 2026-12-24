@@ -85,6 +85,36 @@ def test_normal_subdirectory_keeps_git_discovery(tmp_path):
     target.verify_unchanged()
 
 
+def test_reads_record_whether_the_whole_file_was_seen(tmp_path):
+    root = tmp_path / "target"
+    (root / "sub").mkdir(parents=True)
+    (root / "whole.txt").write_text("abcdef", encoding="utf-8")
+    (root / "sub" / "cut.txt").write_text("abcdef", encoding="utf-8")
+    (root / "wide.txt").write_bytes("abc".encode("utf-16"))
+    (root / "late.bin").write_bytes(b"abcdef\0")
+    (root / "unread.txt").write_text("abcdef", encoding="utf-8")
+    target = Target.prepare(root, tmp_path / "workspace")
+
+    assert target.reads == {}
+    assert target.read_text("./whole.txt", limit=6) == "abcdef"
+    assert target.read_text("sub/cut.txt", limit=5) == "abcde"
+    assert target.read_text("wide.txt")
+    assert target.read_bytes("late.bin", limit=3) == b"abc"
+    with pytest.raises(OSError):
+        target.read_text("missing.txt")
+
+    assert target.reads == {
+        "whole.txt": {"whole": True, "nul": False},
+        "sub/cut.txt": {"whole": False, "nul": False},
+        "wide.txt": {"whole": True, "nul": True},
+        "late.bin": {"whole": False, "nul": True},
+    }
+
+    # A later complete read does not undo an earlier partial one.
+    target.read_bytes("sub/cut.txt")
+    assert target.reads["sub/cut.txt"]["whole"] is False
+
+
 @pytest.mark.parametrize("case", ["bare", "directories", "links", "ignored"])
 def test_target_without_any_file_is_refused(tmp_path, capsys, case):
     target = tmp_path / "target"

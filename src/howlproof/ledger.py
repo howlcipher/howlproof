@@ -44,7 +44,7 @@ class Ledger:
             return cls(path, {"schema": LEDGER_SCHEMA, "artifacts": {}})
         try:
             data = json.loads(path.read_text())
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             raise LedgerError("ledger is not readable JSON") from error
         if not isinstance(data, dict):
             raise LedgerError("ledger must be an object")
@@ -52,6 +52,9 @@ class Ledger:
             raise LedgerError(f"unsupported ledger schema: {data.get('schema')!r}")
         if not isinstance(data.get("artifacts"), dict):
             raise LedgerError("ledger artifacts must be an object")
+        for name, record in data["artifacts"].items():
+            _check_artifact(name, record)
+        _check_text("ledger", {key: data[key] for key in data if key != "artifacts"})
         return cls(path, data)
 
     @contextmanager
@@ -238,6 +241,37 @@ class Ledger:
             for fingerprint, known in record.get("findings", {}).items():
                 rows.append({"artifact": name, "fingerprint": fingerprint, **known})
         return sorted(rows, key=lambda row: row["id"])
+
+
+def _check_artifact(name: str, record: Any) -> None:
+    """Refuse an artifact record that later code could not walk or write out."""
+    # repr keeps a message with a newline or unpaired surrogate to one printable line.
+    where = f"ledger artifact {name!r}"
+    if not isinstance(record, dict):
+        raise LedgerError(f"{where} must be an object")
+    findings = record.get("findings", {})
+    if not isinstance(findings, dict):
+        raise LedgerError(f"{where}: findings must be an object")
+    if not all(isinstance(finding, dict) for finding in findings.values()):
+        raise LedgerError(f"{where}: every finding must be an object")
+    _check_text(where, [name, record])
+
+
+def _check_text(where: str, content: Any) -> None:
+    """Refuse JSON content with text that cannot be written back as UTF-8."""
+    pending: list[Any] = [content]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as error:
+                raise LedgerError(f"{where} holds text that is not valid UTF-8") from error
 
 
 def _event(run_id: str, state: FindingState, note: str) -> dict[str, str]:
