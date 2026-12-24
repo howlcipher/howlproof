@@ -8,6 +8,7 @@ optional `criterion` on review findings, five evidence entry actions and optiona
 `metadata` and `timeout_seconds` on verification plan steps. Validate the JSON
 verification plan emitted by the CLI alongside rendered findings and evidence
 entries. HowlProof's emitted fields and advisory authority are unchanged.
+
 Add `howlproof replay-fixed` (`src/howlproof/regression_replay.py`) to replay
 `VERIFIED_FIXED` findings from a read-only historical ledger against selected
 local Git revisions materialized via safe `git archive` extraction into fresh
@@ -21,10 +22,12 @@ or non-verified checks (exit `40`). Updates `howlproof interop --json` to list
 `replay-fixed` and adds commit-pinned `.github/workflows/replay-fixed.yml`
 exercising a synthetic multi-revision fixture on a weekly schedule and manual
 dispatch.
+
 Add the portable repository-root HowlPlane project manifest (`.ai-project.toml`,
 `schema_version = 1`) declaring HowlProof's context globs, secret and artifact exclusions,
 argv-array CI commands, `ai.capability/v1` capability set, and routing preferences, along
 with contract tests in `tests/test_project_manifest.py`.
+
 Fix `_evaluator_of()` in `howlproof.reproduce` to resolve multi-segment evaluator IDs (such
 as three-segment `publication.*` evaluators) by selecting the longest exact or dot-delimited
 prefix match from `registry.names()`, falling back to the legacy two-segment split only when
