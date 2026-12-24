@@ -1265,18 +1265,192 @@ def test_replay_fixed_publication_manifest_finding_end_to_end(tmp_path, capsys):
     assert (code, report["results"][0]["status"]) == (30, "REGRESSED")
 
 
+_OUTPUT = "node_modules/pkg/app.py"
+
+
+def _prepare_script(tmp_path: Path, body: str, *, mode: int = 0o755) -> Path:
+    script = tmp_path / "prepare.sh"
+    script.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    script.chmod(mode)
+    return script
+
+
+def _build(content: str) -> str:
+    return f"mkdir -p node_modules/pkg && printf '%s\\n' '{content}' > {_OUTPUT}"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (f'TOKEN_VALUE = "{_synthetic_token()}"', (30, "REGRESSED")),
+        ("TOKEN_VALUE = None", (0, "STILL_FIXED")),
+    ],
+)
+def test_replay_fixed_prepare_builds_the_output_the_evaluator_needs(
+    tmp_path, capsys, content, expected
+):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+    body = f'echo "$HOWLPROOF_REVISION in $(pwd)"\n{_build(content)}'
+    script = _prepare_script(tmp_path, body)
+    head = _git(fixture["repo"], "rev-parse", "HEAD")
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD", prepare=script)
+    assert (code, report["results"][0]["status"]) == expected
+
+    prepared = report["materialized"][0]["prepare"]
+    assert prepared["file"] == "prepare.sh"
+    assert prepared["sha256"] == hashlib.sha256(script.read_bytes()).hexdigest()
+    assert prepared["exit_code"] == 0
+    assert prepared["duration_ms"] >= 0
+    assert prepared["added_files"] == [_OUTPUT]
+    assert prepared["changed_files"] == []
+    log = Path(report["report_path"]).parent / head[:12] / "prepare.log"
+    assert log.read_text(encoding="utf-8").startswith(f"{head} in ")
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    ("body", "reason", "changed"),
+    [
+        ("exit 3", "exited with status 3", []),
+        ("echo '# more' >> howlproof.yaml", "changed or removed", ["howlproof.yaml"]),
+        ("rm howlproof.yaml", "changed or removed", ["howlproof.yaml"]),
+        (
+            "cp howlproof.yaml copy && rm howlproof.yaml && ln -s copy howlproof.yaml",
+            "changed or removed",
+            ["howlproof.yaml"],
+        ),
+        ("printf x > \"$(printf 'bad\\377')\"", "not UTF-8", []),
+    ],
+)
+def test_replay_fixed_failed_prepare_is_inconclusive(tmp_path, capsys, body, reason, changed):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+    script = _prepare_script(tmp_path, f"{_build('TOKEN_VALUE = None')}\n{body}")
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD", prepare=script)
+    assert code == 40
+    item = report["results"][0]
+    assert item["status"] == "INCONCLUSIVE"
+    assert reason in item["reason"]
+    assert item["evidence_bundle"] is None
+    assert report["materialized"][0]["prepare"]["changed_files"] == changed
+
+
+def test_replay_fixed_prepare_that_cannot_start_is_inconclusive(tmp_path, capsys):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+    script = _prepare_script(tmp_path, "")
+    script.write_text("#!/nonexistent/interpreter\n", encoding="utf-8")
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD", prepare=script)
+    assert code == 40
+    assert "could not be started" in report["results"][0]["reason"]
+    assert report["materialized"][0]["prepare"]["exit_code"] is None
+
+
+def test_replay_fixed_hanging_prepare_is_killed_with_its_children(tmp_path, capsys, monkeypatch):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+    pids = tmp_path / "pids"
+    script = _prepare_script(tmp_path, f"sleep 30 & echo $$ $! > '{pids}'; wait")
+    monkeypatch.setattr(rr, "PREPARE_TIMEOUT_SECONDS", 1.0)
+
+    started = time.monotonic()
+    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD", prepare=script)
+    assert time.monotonic() - started < 10
+    assert code == 40
+    assert "limit" in report["results"][0]["reason"]
+    assert report["materialized"][0]["prepare"]["exit_code"] == 124
+    recorded = [int(value) for value in pids.read_text().split()]
+    assert len(recorded) == 2
+    for _ in range(100):
+        if not any(_is_running(pid) for pid in recorded):
+            break
+        time.sleep(0.02)
+    assert not any(_is_running(pid) for pid in recorded)
+
+
+@pytest.mark.parametrize("case", ["missing", "not-executable", "directory"])
+def test_replay_fixed_refuses_an_unusable_prepare(tmp_path, capsys, case):
+    fixture = _build_three_commit_fixture(tmp_path)
+    capsys.readouterr()
+    if case == "not-executable":
+        script = _prepare_script(tmp_path, "true", mode=0o644)
+    else:
+        script = tmp_path / ("repo" if case == "directory" else "absent")
+    output_root = tmp_path / "replay-out"
+    args = ["replay-fixed", "--ledger", str(fixture["ledger"]), "--repo", str(fixture["repo"])]
+    args += ["--revision", "HEAD", "--output-root", str(output_root), "--prepare", str(script)]
+
+    assert main([*args, "--json"]) == 2
+    assert "--prepare" in json.loads(capsys.readouterr().err)["error"]
+    assert not output_root.exists()
+
+
+def test_replay_fixed_replays_the_revision_after_a_failed_prepare(tmp_path, capsys):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+    first = _git(fixture["repo"], "rev-parse", "HEAD~1")
+    script = _prepare_script(
+        tmp_path,
+        f'[ "$HOWLPROOF_REVISION" = {first} ] && exit 1\n{_build("TOKEN_VALUE = None")}',
+    )
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, first, "HEAD", prepare=script)
+    assert code == 40
+    assert [row["status"] for row in report["results"]] == ["INCONCLUSIVE", "STILL_FIXED"]
+
+
+def test_replay_fixed_prepare_log_is_scrubbed_and_bounded(tmp_path, capsys):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+    token = _synthetic_token()
+    body = f"head -c 300000 /dev/zero | tr '\\0' a\necho\necho {token} >&2\nexit 1"
+
+    code, report = _replay_cli(
+        fixture, tmp_path, capsys, "HEAD", prepare=_prepare_script(tmp_path, body)
+    )
+    assert code == 40
+    [log] = Path(report["report_path"]).parent.glob("*/prepare.log")
+    text = log.read_text(encoding="utf-8")
+    assert len(text) == 20_000
+    assert token not in text
+    assert text.endswith("[REDACTED]\n")
+
+
+@pytest.mark.parametrize("case", ["symlink", "linked-directory", "oversized"])
+def test_replay_fixed_prepared_output_the_evaluator_cannot_copy_is_inconclusive(
+    tmp_path, capsys, monkeypatch, case
+):
+    fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
+    body = {
+        "symlink": "mkdir -p node_modules/pkg real && echo x > real/app.py"
+        f" && ln -s ../../real/app.py {_OUTPUT}",
+        "linked-directory": "mkdir -p node_modules real && echo x > real/app.py"
+        " && ln -s ../real node_modules/pkg",
+        "oversized": _build("#" * 5000),
+    }[case]
+    monkeypatch.setattr("howlproof.target.MAX_FILE_BYTES", 4096)
+
+    code, report = _replay_cli(
+        fixture, tmp_path, capsys, "HEAD", prepare=_prepare_script(tmp_path, body)
+    )
+    assert code == 40
+    expected = "too large" if case == "oversized" else "symlink"
+    assert expected in report["results"][0]["reason"]
+
+
 def _replay_cli(
     fixture: dict[str, Any],
     tmp_path: Path,
     capsys: Any,
     *revisions: str,
     config: Path | None = None,
+    prepare: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     args = ["replay-fixed", "--ledger", str(fixture["ledger"]), "--repo", str(fixture["repo"])]
     for revision in revisions:
         args += ["--revision", revision]
     if config is not None:
         args += ["--config", str(config)]
+    if prepare is not None:
+        args += ["--prepare", str(prepare)]
     code = main([*args, "--output-root", str(tmp_path / "replay-out"), "--json"])
     captured = capsys.readouterr()
     return code, json.loads(captured.out)
@@ -1318,6 +1492,7 @@ def test_interop_lists_replay_fixed(capsys):
         "--artifact",
         "--config",
         "--allow-network",
+        "--prepare",
         "--json",
     ):
         assert flag in entry["flags"]

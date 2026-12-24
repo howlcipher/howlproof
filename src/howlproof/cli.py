@@ -195,6 +195,14 @@ def build_parser() -> argparse.ArgumentParser:
     replay_fixed_cmd.add_argument(
         "--allow-network", action="store_true", help="permit checks that reach outside this machine"
     )
+    replay_fixed_cmd.add_argument(
+        "--prepare",
+        type=Path,
+        metavar="EXECUTABLE",
+        help="run in each revision copy before replay, for example to build it; it runs with "
+        "your permissions, like the contract's service command, and may add files but not "
+        "change or remove the revision's own",
+    )
     replay_fixed_cmd.add_argument("--json", action="store_true", help="print the replay report")
 
     accept = commands.add_parser(
@@ -674,6 +682,7 @@ def _replay_fixed(args: argparse.Namespace) -> int:
         config_path=args.config,
         allow_network=args.allow_network,
         registry=build_registry(),
+        prepare=args.prepare,
     )
     if args.json:
         print(json.dumps(report, indent=2))

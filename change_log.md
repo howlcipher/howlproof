@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Let `howlproof replay-fixed` replay findings that need a built, running service.
+`--prepare <executable>` runs once in each revision copy, with the operator's
+permissions, and may add files; a failure, a timeout or a changed revision file is
+`INCONCLUSIVE`. A finding file that is then a symlink or too large to copy is
+`INCONCLUSIVE` too. The `injection` contract gains `site_port` and `seed_headers`,
+and `web.dom_injection` names a failed seed request's status when the payload did
+not reach the page.
+
 Tie `howlproof replay-fixed` verdicts to the evidence. A historical bundle whose
 recorded commit is missing from `--repo`, or that records none, is
 `INCONCLUSIVE`. A check that still fails only for findings the same bundle

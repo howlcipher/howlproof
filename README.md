@@ -223,6 +223,56 @@ Use `--artifact <name>` to restrict replay to one artifact identity, `--config
 <path>` to supply an explicit contract, and `--allow-network` only when a
 replayed evaluator requires network access.
 
+`--prepare <executable>` is for a finding that needs something Git does not hold,
+such as the build outputs a service serves. HowlProof runs the executable, with no
+arguments, once in each materialized revision before anything there is replayed.
+For example, when each revision builds with its own `scripts/build.sh`, save this
+as `prepare.sh`:
+
+```bash
+#!/bin/sh
+set -eu
+echo "building $HOWLPROOF_REVISION"
+exec scripts/build.sh
+```
+
+```bash
+chmod +x prepare.sh
+howlproof replay-fixed \
+  --ledger /path/to/historical-proof \
+  --repo /path/to/local-repo \
+  --revision main \
+  --output-root /tmp/howlproof-replay-built \
+  --prepare ./prepare.sh
+```
+
+- It runs with your permissions, like the contract's service command. It is not
+  sandboxed: it, and any code of the revision that it builds, can write anywhere
+  you can, including `--repo` and `--ledger`. Replay only revisions you trust.
+- Its working directory is the revision copy, which is not a Git work tree, and
+  `HOWLPROOF_REVISION` holds the full commit id.
+- It may add files. It may not change or remove a file that came from the
+  revision. Contents are compared before and after, not permission bits; a file
+  replaced by a symlink or other non-regular file counts as changed.
+- It has 900 seconds and its own process group, which is killed at the limit and
+  again when it returns. A process that leaves the group is not stopped.
+- A non-zero exit, a timeout, a failure to start, a changed or removed revision
+  file, or an added file name that is not UTF-8 makes every selected finding at
+  that revision `INCONCLUSIVE` with the reason. Other revisions are still replayed.
+- A path that is not an existing executable regular file is refused with exit `2`.
+  A symlink to one is followed.
+- The last 20,000 characters of its output, with recognised secret patterns
+  redacted, are written to `<output-root>/<run-id>/<sha[:12]>/prepare.log`.
+  Redaction is best effort, so do not print credentials.
+- The revision's `materialized` row gains a `prepare` object: `file`, `sha256`,
+  `exit_code` (`124` after a timeout, `null` if it did not start), `duration_ms`,
+  `added_files` and `changed_files` (at most 50 each) and their full
+  `added_files_count` and `changed_files_count`. It is not run, and there is no
+  such object, when no finding is selected or the revision was not materialized.
+- A finding whose file is then a symlink, lies beneath one, or is too large to
+  copy is `INCONCLUSIVE`. Symlinked or oversized outputs are not copied to the
+  evaluator, so build regular files.
+
 - `--output-root` must be strictly separate from `--ledger` and `--repo`
   (equal, nested, parent-overlapping, or symlinked roots are refused with exit
   `2`). A symlink directly under the filesystem root, such as `/home` on Fedora
@@ -384,6 +434,42 @@ IDs produce `ERROR`, never a clean uniqueness result. Requests are bounded to
 burst against the service started in the workspace; it does not establish absence
 of lost updates or durable storage. Use `requirement: checks_pass` with `checks: [api.concurrency]` in an
 acceptance criterion when successful execution of this check is required.
+
+## Browser injection checks
+
+The `injection` contract section drives `web.dom_injection`: it writes an authored
+payload into a seed file, calls the running service's seed request, serves the
+interface and watches a real browser. Two optional fields cover artifacts that
+restrict who may call them:
+
+```yaml
+injection:
+  app_root: frontend
+  page: index.html
+  seed_request: POST /api/seed
+  site_port: 8765
+  seed_headers:
+    X-Seed-Token: throwaway-local-value
+  payloads:
+    - name: item_name
+      file: data/seed.json
+      pointer: /items/0/name
+      value: "<img src=x onerror=\"window.__howlproof_injection=1\">"
+```
+
+- `site_port` (1024 to 65535) serves the interface on that loopback port, for an
+  artifact that accepts only listed origins: the origin is then
+  `http://127.0.0.1:<site_port>`. Without it any free port is used. If the port
+  cannot be bound, the check is `UNAVAILABLE`.
+- `seed_headers` holds at most 10 headers for this check's seed request. They are
+  not added to `service.seed` or to recorded reproduction steps. Names must be
+  HTTP tokens, and values printable Latin-1 without line breaks.
+- **The headers are stored in the evidence. Use a throwaway value, never a real
+  credential.** Redaction is not a safeguard here. A value it does recognise, such
+  as that of an `Authorization` header, is stored as `[REDACTED]`, so a replay
+  that takes its contract from the bundle sends that instead; pass `--config`.
+- When the payload does not reach the page and the seed request did not return a
+  2xx status, the reason names the status, or the error if there was no response.
 
 ## Acceptance criteria
 

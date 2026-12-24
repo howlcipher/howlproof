@@ -22,7 +22,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import IO, Any
 
 from pydantic import ValidationError
 
@@ -31,9 +31,10 @@ from howlproof import target as target_limits
 from howlproof.config import ProofConfig, default_config, find_config, read_config
 from howlproof.engine import EvaluationError, evaluate
 from howlproof.evaluators import build_registry
-from howlproof.evidence import AUTHORITY, Bundle, BundleError, new_run_id, scrub
+from howlproof.evidence import AUTHORITY, Bundle, BundleError, new_run_id, redact, scrub
 from howlproof.ledger import LEDGER_NAME, Ledger
 from howlproof.model import EXIT_CODES, FindingState, Verdict
+from howlproof.process import stop
 from howlproof.registry import Registry
 from howlproof.reproduce import (
     CONFIRMED,
@@ -43,7 +44,7 @@ from howlproof.reproduce import (
     registry_has,
     replay,
 )
-from howlproof.target import MAX_FILES, SKIP_DIRS, TargetError
+from howlproof.target import MAX_FILES, SKIP_DIRS, TargetError, file_digest
 
 REPLAY_SCHEMA = "howlproof.replay_fixed/v1"
 MAX_EXTRACTED_BYTES = 512 * 1024 * 1024
@@ -53,6 +54,15 @@ MAX_TREE_ENTRIES = MAX_FILES + 5_000
 GIT_DEADLINE_SECONDS = 300.0
 _MAX_SKIPPED_ROWS = 50
 _COPY_CHUNK = 64 * 1024
+#: Wall-clock limit for one run of the --prepare executable.
+PREPARE_TIMEOUT_SECONDS = 900.0
+PREPARE_LOG_NAME = "prepare.log"
+_PREPARE_LOG_CHARS = 20_000
+#: Read more than is kept, so a secret is redacted before the log is cut to length.
+_PREPARE_LOG_WINDOW_BYTES = 256 * 1024
+#: Dropped from the head of a cut window, where a secret may have lost its prefix.
+_PREPARE_LOG_MARGIN_CHARS = 4_096
+_MAX_PREPARE_ROWS = 50
 _FILE_MODES = {b"100644": 0o600, b"100755": 0o700}
 _SKIPPED_MODES = {b"120000": "symlink", b"160000": "submodule"}
 _LFS_PREFIX = b"version https://git-lfs.github.com/spec/"
@@ -121,11 +131,17 @@ def replay_fixed(
     config_path: Path | None = None,
     allow_network: bool = False,
     registry: Registry | None = None,
+    prepare: Path | None = None,
 ) -> dict[str, Any]:
-    """Repeat VERIFIED_FIXED checks against selected Git revisions without mutating history."""
+    """Repeat VERIFIED_FIXED checks against selected Git revisions without mutating history.
+
+    ``prepare`` is an operator's executable, run once in each materialized revision with the
+    operator's own permissions before anything there is replayed.
+    """
     resolved_ledger, resolved_repo, resolved_output = _validate_roots(
         ledger_root, repo_root, output_root
     )
+    executable = _resolve_prepare(prepare) if prepare is not None else None
     explicit_config = read_config(config_path) if config_path is not None else None
     git_seconds_used = _resolve_revisions(resolved_repo, revisions)
     resolved_revisions = list(git_seconds_used)
@@ -208,10 +224,16 @@ def replay_fixed(
                     )
                 except (OSError, ValueError) as error:
                     record.error = f"revision {sha} could not be materialized: {error}"
-                materialized.append(record.to_row(sha))
+                row = record.to_row(sha)
+                materialized.append(row)
 
-                used_dirs: set[str] = set()
+                used_dirs: set[str] = {PREPARE_LOG_NAME}
                 with _isolated_git_discovery(revision_dir):
+                    unprepared = ""
+                    if executable is not None and not record.error:
+                        row["prepare"], unprepared = _run_prepare(
+                            executable, sha, revision_dir, run_dir / sha[:12]
+                        )
                     for entry in selected:
                         key = (str(entry["artifact"]), str(entry["id"]), str(entry["fingerprint"]))
                         loaded_bundle, historical_finding, bundle_path, locate_error = (
@@ -225,6 +247,7 @@ def replay_fixed(
                         )
                         unseen = (
                             record.error
+                            or unprepared
                             or unbound
                             or _unseen_location(
                                 historical_finding or {},
@@ -267,6 +290,127 @@ def replay_fixed(
         raise
 
     return finish(_summary_reason(results), complete=True)
+
+
+def _resolve_prepare(path: Path) -> Path:
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"--prepare executable cannot be resolved: {path}: {error}") from error
+    if not resolved.is_file() or not os.access(resolved, os.X_OK):
+        raise ValueError(f"--prepare must be an existing executable regular file: {path}")
+    return resolved
+
+
+def _added_names(root: Path, known: dict[str, str]) -> list[str]:
+    """Files and links under root that are not in known."""
+    added: list[str] = []
+    for directory, dirnames, filenames in os.walk(root):
+        links = [name for name in dirnames if os.path.islink(os.path.join(directory, name))]
+        for name in (*filenames, *links):
+            relative = Path(directory, name).relative_to(root).as_posix()
+            if relative not in known:
+                added.append(relative)
+    return sorted(added)
+
+
+def _digest_in_place(path: Path) -> str | None:
+    """Digest of a regular file reached through no symlink, or None for anything else."""
+    try:
+        if path.resolve() != path or not path.is_file():
+            return None
+        return file_digest(path)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _printable_name(name: str) -> str:
+    return name.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+def _log_tail(output: IO[bytes]) -> str:
+    """The last characters of the output, redacted before they are cut to length."""
+    size = output.seek(0, os.SEEK_END)
+    output.seek(max(0, size - _PREPARE_LOG_WINDOW_BYTES))
+    text = redact(output.read(_PREPARE_LOG_WINDOW_BYTES).decode("utf-8", errors="replace"))
+    if size > _PREPARE_LOG_WINDOW_BYTES:
+        text = text[_PREPARE_LOG_MARGIN_CHARS:]
+    return text[-_PREPARE_LOG_CHARS:]
+
+
+def _run_prepare(
+    executable: Path, sha: str, revision_dir: Path, log_dir: Path
+) -> tuple[dict[str, Any], str]:
+    """Run the operator's executable in a revision copy.
+
+    Returns the report's ``prepare`` object and why the revision cannot be replayed, or
+    an empty string. The executable may add files; it may not change or remove one.
+    """
+    before = {
+        name: file_digest(revision_dir / name) for name in _added_names(revision_dir, known={})
+    }
+    log_dir.mkdir(parents=True, exist_ok=True)
+    digest = ""
+    exit_code: int | None = None
+    failure = ""
+    started = time.monotonic()
+    with tempfile.TemporaryFile() as output:
+        try:
+            digest = file_digest(executable)
+            process = subprocess.Popen(
+                [str(executable)],
+                cwd=revision_dir,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "HOWLPROOF_REVISION": sha},
+                text=True,
+                start_new_session=os.name == "posix",
+            )
+        except OSError as error:
+            failure = f"it could not be started: {error}"
+        else:
+            try:
+                exit_code = process.wait(timeout=PREPARE_TIMEOUT_SECONDS)
+                if exit_code != 0:
+                    failure = f"it exited with status {exit_code}"
+            except subprocess.TimeoutExpired:
+                exit_code = 124
+                failure = f"it exceeded the {PREPARE_TIMEOUT_SECONDS:g} second limit and was killed"
+            finally:
+                # Also ends anything it left running, before the files are compared.
+                stop(process, kill=True)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        log = _log_tail(output)
+
+    log_path = log_dir / PREPARE_LOG_NAME
+    log_path.touch(mode=0o600)
+    log_path.write_text(log, encoding="utf-8")
+
+    changed = sorted(
+        name for name, was in before.items() if _digest_in_place(revision_dir / name) != was
+    )
+    added = _added_names(revision_dir, before)
+    if not failure and changed:
+        failure = f"it changed or removed {len(changed)} file(s) of the revision"
+    if not failure and any(_printable_name(name) != name for name in added):
+        failure = "it added a file whose name is not UTF-8"
+    result = {
+        "file": _printable_name(executable.name),
+        "sha256": digest,
+        "exit_code": exit_code,
+        "duration_ms": duration_ms,
+        "added_files": [_printable_name(name) for name in added[:_MAX_PREPARE_ROWS]],
+        "added_files_count": len(added),
+        "changed_files": changed[:_MAX_PREPARE_ROWS],
+        "changed_files_count": len(changed),
+    }
+    if not failure:
+        return result, ""
+    return result, (
+        f"--prepare {result['file']!r} failed at this revision: {failure}; "
+        f"its output is in {log_dir.name}/{PREPARE_LOG_NAME}"
+    )
 
 
 def _unseen_item(
@@ -663,9 +807,17 @@ def _unseen_location(
             f"the finding's file {location!r} is a Git LFS pointer at this revision; "
             "LFS content is not fetched"
         )
-    if path.as_posix() in record.oversized:
-        return f"the finding's file {location!r} is too large and is not copied to the evaluator"
+    # Git symlinks are never materialized, so one found here was made by --prepare.
+    if any((revision_dir / part).is_symlink() for part in (path, *path.parents)):
+        return (
+            f"the finding's file {location!r} is reached through a symlink, "
+            "which is not copied to the evaluator"
+        )
     present = (revision_dir / path).is_file()
+    if path.as_posix() in record.oversized or (
+        present and (revision_dir / path).stat().st_size > target_limits.MAX_FILE_BYTES
+    ):
+        return f"the finding's file {location!r} is too large and is not copied to the evaluator"
     if not present and _covers([*recorded_outputs, *replayed_outputs], path):
         return (
             f"the finding's file {location!r} is a build output that the contract adds with "
