@@ -1,11 +1,18 @@
 """A claimed fix requires a successful rerun of the original check."""
 
+import hashlib
+import json
+from pathlib import Path
+
 import pytest
 
 from howlproof.config import ProofConfig
+from howlproof.engine import evaluate
+from howlproof.evaluators import build_registry
+from howlproof.evidence import Bundle
 from howlproof.model import FindingState
-from howlproof.registry import Registry
-from howlproof.reproduce import verify_fix
+from howlproof.registry import Context, Evaluator, Outcome, Registry
+from howlproof.reproduce import _evaluator_of, verify_fix
 
 
 @pytest.mark.parametrize(
@@ -217,3 +224,270 @@ def test_verify_api_requires_an_original_tree_digest(tmp_path):
             Registry(),
             tmp_path / "proof",
         )
+
+
+class _StubEvaluator(Evaluator):
+    def __init__(self, evaluator_id: str) -> None:
+        self.id = evaluator_id
+
+    def evaluate(self, context: Context) -> Outcome:
+        return Outcome()
+
+
+def _registry_with(*evaluator_ids: str) -> Registry:
+    registry = Registry()
+    for evaluator_id in evaluator_ids:
+        registry.register(_StubEvaluator(evaluator_id))
+    return registry
+
+
+@pytest.mark.parametrize(
+    "registered,check_id,expected",
+    [
+        (["secrets.scan"], "secrets.scan", "secrets.scan"),
+        (["secrets.scan"], "secrets.scan.token", "secrets.scan"),
+        (
+            ["publication.manifest.consistency"],
+            "publication.manifest.consistency",
+            "publication.manifest.consistency",
+        ),
+        (
+            ["publication.manifest.consistency"],
+            "publication.manifest.consistency.sha256",
+            "publication.manifest.consistency",
+        ),
+        (
+            ["publication.manifest", "publication.manifest.consistency"],
+            "publication.manifest.consistency",
+            "publication.manifest.consistency",
+        ),
+        (
+            ["publication.manifest.consistency", "publication.manifest"],
+            "publication.manifest.consistency",
+            "publication.manifest.consistency",
+        ),
+        (
+            ["publication.manifest", "publication.manifest.consistency"],
+            "publication.manifest.consistency.sha256",
+            "publication.manifest.consistency",
+        ),
+        (
+            ["publication.manifest.consistency", "publication.manifest"],
+            "publication.manifest.other",
+            "publication.manifest",
+        ),
+        (
+            ["a.b", "a.b.c", "a.b.c.d"],
+            "a.b.c.d.leaf",
+            "a.b.c.d",
+        ),
+        (
+            ["secrets.scan"],
+            "secrets.scanner",
+            "secrets.scanner",
+        ),
+        (
+            ["publication.manifest", "publication.manifest.consist"],
+            "publication.manifest.consistency",
+            "publication.manifest",
+        ),
+        (
+            ["publication.manifest.check"],
+            "publication.manifest.checker",
+            "publication.manifest",
+        ),
+        (
+            ["secrets.scan"],
+            "unknown.multi.segment.check",
+            "unknown.multi",
+        ),
+        (
+            [],
+            "publication.manifest.consistency",
+            "publication.manifest",
+        ),
+    ],
+)
+def test_evaluator_of_resolves_longest_registered_prefix(registered, check_id, expected):
+    registry = _registry_with(*registered)
+    assert _evaluator_of({"check_id": check_id}, registry) == expected
+
+
+def test_evaluator_of_ignores_registration_order_for_unsorted_names():
+    class _OrderedNamesRegistry(Registry):
+        def __init__(self, names: list[str]) -> None:
+            super().__init__()
+            self._names = names
+
+        def names(self) -> list[str]:
+            return list(self._names)
+
+    short_first = _OrderedNamesRegistry(
+        ["publication.manifest", "publication.manifest.consistency"]
+    )
+    long_first = _OrderedNamesRegistry(["publication.manifest.consistency", "publication.manifest"])
+    finding = {"check_id": "publication.manifest.consistency.sha256"}
+    assert _evaluator_of(finding, short_first) == "publication.manifest.consistency"
+    assert _evaluator_of(finding, long_first) == "publication.manifest.consistency"
+
+
+@pytest.mark.parametrize(
+    "finding,expected",
+    [
+        ({"check_id": "secrets.scan"}, "secrets.scan"),
+        ({"check_id": "secrets.scan.token"}, "secrets.scan"),
+        ({"check_id": "publication.manifest.consistency"}, "publication.manifest"),
+        ({"check_id": None}, ""),
+        ({}, ""),
+    ],
+)
+def test_evaluator_of_falls_back_to_two_segments_without_registry(finding, expected):
+    assert _evaluator_of(finding) == expected
+    assert _evaluator_of(finding, None) == expected
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        {"check_id": ""},
+        {"check_id": None},
+        {},
+        {"check_id": 123},
+        {"check_id": True},
+        {"check_id": ["a.b.c"]},
+    ],
+)
+def test_evaluator_of_returns_empty_for_missing_or_non_string_check_id(finding):
+    registry = _registry_with("secrets.scan", "publication.manifest.consistency")
+    assert _evaluator_of(finding, registry) == ""
+    assert _evaluator_of(finding) == ""
+
+
+def _write_publication_fixture(root: Path, *, bad_checksum: bool) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    files = {
+        "SUMMARY.md": b"# Fixture Summary\n\nMinimal publication fixture.\n",
+        "README.md": b"# Fixture Readme\n\nInstructions.\n",
+        "post.txt": b"Verified publication post body.\n",
+    }
+    entries = []
+    for rel_path, content in files.items():
+        (root / rel_path).write_bytes(content)
+        digest = hashlib.sha256(content).hexdigest()
+        if bad_checksum and rel_path == "post.txt":
+            digest = "0" * 64
+        entries.append(
+            {
+                "path": rel_path,
+                "size_bytes": len(content),
+                "sha256": digest,
+            }
+        )
+    manifest = {
+        "campaign": "FIXTURE_PUBLICATION",
+        "files_count": len(entries),
+        "files": entries,
+    }
+    (root / "MANIFEST.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def test_verify_fix_resolves_three_segment_publication_evaluator(tmp_path):
+    target = tmp_path / "publication-target"
+    _write_publication_fixture(target, bad_checksum=True)
+
+    config = ProofConfig(
+        schema_version=1,
+        artifact="publication-fixture",
+        profiles=["publication"],
+    )
+    registry = build_registry()
+    initial = evaluate(
+        target_root=target,
+        config=config,
+        registry=registry,
+        evidence_root=tmp_path / "initial-proof",
+    )
+
+    initial_checks = {c["check_id"]: c for c in initial["checks"]}
+    assert initial_checks["publication.manifest.consistency"]["status"] == "FAILED"
+    matching_findings = [
+        f for f in initial["findings"] if f["check_id"] == "publication.manifest.consistency"
+    ]
+    assert len(matching_findings) == 1
+    finding = matching_findings[0]
+    original_digest = initial["target"]["tree_digest_before"]
+    assert original_digest
+
+    _write_publication_fixture(target, bad_checksum=False)
+
+    fix_result = verify_fix(
+        finding=finding,
+        recorded_tree_digest=original_digest,
+        target_root=target,
+        config=config,
+        registry=registry,
+        evidence_root=tmp_path / "verify-proof",
+    )
+
+    assert fix_result.outcome == FindingState.VERIFIED_FIXED.value
+    assert fix_result.still_present is False
+    assert fix_result.detail["evaluator"] == "publication.manifest.consistency"
+    assert fix_result.detail["checks"] == ["publication.manifest.consistency"]
+
+    rerun_bundle = Bundle.load(Path(fix_result.detail["path"]))
+    rerun_checks = {c["check_id"]: c for c in rerun_bundle["result"]["checks"]}
+    assert list(rerun_checks) == ["publication.manifest.consistency"]
+    assert rerun_checks["publication.manifest.consistency"]["status"] == "VERIFIED"
+
+
+def test_verify_fix_reports_retested_when_three_segment_publication_defect_remains(tmp_path):
+    target = tmp_path / "publication-target-unfixed"
+    _write_publication_fixture(target, bad_checksum=True)
+
+    config = ProofConfig(
+        schema_version=1,
+        artifact="publication-fixture",
+        profiles=["publication"],
+    )
+    registry = build_registry()
+    initial = evaluate(
+        target_root=target,
+        config=config,
+        registry=registry,
+        evidence_root=tmp_path / "initial-proof",
+    )
+
+    initial_checks = {c["check_id"]: c for c in initial["checks"]}
+    assert initial_checks["publication.manifest.consistency"]["status"] == "FAILED"
+    matching_findings = [
+        f for f in initial["findings"] if f["check_id"] == "publication.manifest.consistency"
+    ]
+    assert len(matching_findings) == 1
+    finding = matching_findings[0]
+    original_digest = initial["target"]["tree_digest_before"]
+    assert original_digest
+
+    manifest_path = target / "MANIFEST.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["campaign"] = "FIXTURE_PUBLICATION_UPDATED"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    fix_result = verify_fix(
+        finding=finding,
+        recorded_tree_digest=original_digest,
+        target_root=target,
+        config=config,
+        registry=registry,
+        evidence_root=tmp_path / "verify-proof",
+    )
+
+    assert fix_result.detail["current_tree_digest"] != original_digest
+    assert fix_result.outcome == FindingState.RETESTED.value
+    assert fix_result.still_present is True
+    assert fix_result.detail["evaluator"] == "publication.manifest.consistency"
+    assert fix_result.detail["checks"] == ["publication.manifest.consistency"]
+
+    rerun_bundle = Bundle.load(Path(fix_result.detail["path"]))
+    rerun_checks = {c["check_id"]: c for c in rerun_bundle["result"]["checks"]}
+    assert list(rerun_checks) == ["publication.manifest.consistency"]
+    assert rerun_checks["publication.manifest.consistency"]["status"] == "FAILED"

@@ -25,6 +25,13 @@ Add the portable repository-root HowlPlane project manifest (`.ai-project.toml`,
 `schema_version = 1`) declaring HowlProof's context globs, secret and artifact exclusions,
 argv-array CI commands, `ai.capability/v1` capability set, and routing preferences, along
 with contract tests in `tests/test_project_manifest.py`.
+Fix `_evaluator_of()` in `howlproof.reproduce` to resolve multi-segment evaluator IDs (such
+as three-segment `publication.*` evaluators) by selecting the longest exact or dot-delimited
+prefix match from `registry.names()`, falling back to the legacy two-segment split only when
+no registered evaluator matches or no registry is supplied. Pass the registry from
+`verify_fix()` so rerunning a three-segment evaluator finding scopes to that evaluator and
+reaches `VERIFIED_FIXED` when repaired instead of falling back to `default` and returning
+`RETESTED`.
 
 Add `docs/signed_evidence_reconciliation.md`, which checks the archived signed-evidence
 roadmap claims against the current signing, scope and ingestion contracts. It marks which
