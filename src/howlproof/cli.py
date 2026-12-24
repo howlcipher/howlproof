@@ -34,6 +34,7 @@ from howlproof.model import (
     Verdict,
 )
 from howlproof.registry import load_profiles, select
+from howlproof.regression_replay import ReplayIntegrityError
 from howlproof.report import render_report, render_terminal
 from howlproof.reproduce import FixRefused, replay, verify_fix
 from howlproof.target import TargetError
@@ -164,6 +165,38 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--allow-network", action="store_true")
     verify.add_argument("--json", action="store_true")
 
+    replay_fixed_cmd = commands.add_parser(
+        "replay-fixed",
+        help="re-evaluate VERIFIED_FIXED findings against selected Git revisions",
+    )
+    replay_fixed_cmd.add_argument(
+        "--ledger", type=Path, required=True, help="read-only historical evidence root"
+    )
+    replay_fixed_cmd.add_argument(
+        "--repo", type=Path, required=True, help="read-only local Git repository"
+    )
+    replay_fixed_cmd.add_argument(
+        "--revision",
+        action="append",
+        dest="revisions",
+        required=True,
+        help="Git revision expression to replay against (repeatable)",
+    )
+    replay_fixed_cmd.add_argument(
+        "--output-root",
+        type=Path,
+        required=True,
+        help="fresh output root strictly separate from --ledger and --repo",
+    )
+    replay_fixed_cmd.add_argument("--artifact", help="restrict replay to one artifact identity")
+    replay_fixed_cmd.add_argument(
+        "--config", type=Path, help="optional explicit evaluation contract"
+    )
+    replay_fixed_cmd.add_argument(
+        "--allow-network", action="store_true", help="permit checks that reach outside this machine"
+    )
+    replay_fixed_cmd.add_argument("--json", action="store_true", help="print the replay report")
+
     accept = commands.add_parser(
         "accept",
         help="record a decision to live with a finding, with a reason that stays attached",
@@ -223,7 +256,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return _dispatch(args)
-    except SignatureError as error:
+    except (SignatureError, ReplayIntegrityError) as error:
         return _fail(str(error), EXIT_INTEGRITY)
     except (BundleError, LedgerError, TargetError, FixRefused, KeyError) as error:
         return _fail(str(error).strip("'"), EXIT_USAGE)
@@ -314,6 +347,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         return _reproduce(args)
     if args.command == "verify-fix":
         return _verify_fix(args)
+    if args.command == "replay-fixed":
+        return _replay_fixed(args)
     if args.command == "accept":
         return _accept(args)
     if args.command == "compare":
@@ -625,6 +660,40 @@ def _verify_fix(args: argparse.Namespace) -> int:
         print(f"  {outcome.reason}")
         print(f"  re-evaluation: {outcome.detail.get('path', 'none')}")
     return 0 if outcome.outcome == FindingState.VERIFIED_FIXED.value else EXIT_CODES[Verdict.REJECT]
+
+
+def _replay_fixed(args: argparse.Namespace) -> int:
+    from howlproof.regression_replay import exit_code_for_report, replay_fixed
+
+    report = replay_fixed(
+        ledger_root=args.ledger,
+        repo_root=args.repo,
+        revisions=args.revisions,
+        output_root=args.output_root,
+        artifact=args.artifact,
+        config_path=args.config,
+        allow_network=args.allow_network,
+        registry=build_registry(),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        counts = report["counts"]
+        print(
+            f"replay-fixed {report['run_id']}: {report['status']} "
+            f"(still_fixed={counts['still_fixed']}, "
+            f"regressed={counts['regressed']}, "
+            f"inconclusive={counts['inconclusive']})"
+        )
+        if report.get("reason"):
+            print(f"  {report['reason']}")
+        for item in report["results"]:
+            print(
+                f"  [{item['status']}] {item['revision'][:12]} "
+                f"{item['finding_id']} ({item['artifact']}): {item['reason']}"
+            )
+        print(f"  report: {report['report_path']}")
+    return exit_code_for_report(report)
 
 
 #: A dismissal has to say something. HowlPlane's reconciliation refuses a silent one

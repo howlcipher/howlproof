@@ -21,6 +21,7 @@ from howlproof.handoff import (
 )
 from howlproof.ledger import LEDGER_SCHEMA
 from howlproof.model import EXIT_CODES, EXIT_INTEGRITY, EXIT_INTERNAL, EXIT_USAGE
+from howlproof.regression_replay import REPLAY_SCHEMA
 
 SCHEMA = "howl.interop/v1"
 
@@ -51,6 +52,7 @@ EMITS = {
     ],
     "plane": ["howlproof.plane_ingestion/v1"],
     "calibrate": ["howlproof.calibration/v1"],
+    "replay-fixed": [REPLAY_SCHEMA],
     "interop": [SCHEMA],
 }
 

@@ -31,7 +31,7 @@ The check does not infer storage durability or lost-update safety.
 | 2 | Detect lost updates | Add declared state observations before and after parallel mutations and compare expected state deltas, alongside response-ID checks |
 | 2 | Inject dependency faults | Exercise an explicitly declared local dependency through timeout, disconnect and invalid-response faults; keep simulation labels precise |
 | Partially complete | Authenticate exported evidence | Detached SSH manifest signatures and explicit allowed-signers policy reject changed evidence, reindexed forgeries and unknown identities. Key provisioning, rotation and revocation procedures remain consumer-owned |
-| 3 | Replay ecosystem regressions | Re-evaluate previously fixed findings across explicitly selected artifact revisions, preserving new evidence separately from historical bundles |
+| Implemented (advisory) | Replay ecosystem regressions | `howlproof replay-fixed` emits `howlproof.replay_fixed/v1` (advisory), re-evaluates `VERIFIED_FIXED` findings across selected Git revisions via `git archive` into fresh temporary directories, refuses overlapping or symlinked roots, keeps fresh evidence strictly under `--output-root`, and treats missing or tampered historical bundles as `INCONCLUSIVE` (exit `40`). `.github/workflows/replay-fixed.yml` exercises the CLI weekly against a synthetic multi-revision fixture; operator runs on real ledgers supply their own local ledger, repository, revisions, and output root |
 | 3 | Validate real outcomes | Compare advisory verdicts with later observed defects before making claims about production readiness or detection rates |
 
 Uncompleted rows are acceptance targets. Signing requires
