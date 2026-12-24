@@ -430,6 +430,7 @@ def test_prompt_injection_does_not_pass_when_entrypoint_fails(tmp_path, monkeypa
 
     target_dir = tmp_path / "target"
     target_dir.mkdir()
+    (target_dir / "README.md").write_text("# Fixture\n", encoding="utf-8")
     target = Target.prepare(target_dir, tmp_path / "workspace")
     monkeypatch.setattr(
         target,
