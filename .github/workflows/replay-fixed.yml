@@ -3,6 +3,22 @@ on:
   schedule:
     - cron: '23 9 * * 1'
   workflow_dispatch:
+  # A change to the replay is exercised before it is merged.
+  pull_request:
+    paths:
+      - '.github/workflows/replay-fixed.yml'
+      - 'scripts/replay_recorded.py'
+      - 'scripts/prepare_howlboard.sh'
+      - 'dogfood/howlboard/**'
+      - 'src/howlproof/regression_replay.py'
+      - 'src/howlproof/reproduce.py'
+      - 'src/howlproof/evaluators/web.py'
+      - 'src/howlproof/evaluators/markup.py'
+      - 'src/howlproof/config.py'
+      - 'src/howlproof/engine.py'
+      - 'src/howlproof/ledger.py'
+      - 'src/howlproof/service.py'
+      - 'src/howlproof/target.py'
 permissions:
   contents: read
 concurrency:
@@ -157,3 +173,41 @@ jobs:
               assert snapshot(repo) == repo_before, "target repo mutated"
               print("Synthetic replay-fixed CI verification passed.")
           PY
+
+  replay-recorded:
+    name: Replay of HowlBoard's recorded fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip setuptools
+      - run: pip install -e . 'playwright>=1.50'
+      - run: python -m playwright install --with-deps chromium
+      - name: Clone HowlBoard and HowlFrame
+        run: |
+          git clone https://github.com/howlcipher/howlboard.git "$RUNNER_TEMP/howlboard"
+          git clone https://github.com/howlcipher/howlframe.git "$RUNNER_TEMP/howlframe"
+      - name: Build the compiler of the recorded revisions
+        run: |
+          cd "$RUNNER_TEMP/howlframe"
+          git checkout --quiet c79c67d84d2717186f5ed75e236219d139e8761e
+          go build -o "$RUNNER_TEMP/howlframe-period" howlframe.go
+      - name: Install the released compiler that current HowlBoard pins
+        run: bash "$RUNNER_TEMP/howlboard/scripts/install_howlframe.sh"
+      - name: Replay the recorded findings, controls first
+        run: |
+          python scripts/replay_recorded.py \
+            --howlboard "$RUNNER_TEMP/howlboard" \
+            --period-compiler "$RUNNER_TEMP/howlframe-period" \
+            --current-compiler "$RUNNER_TEMP/howlboard/howlframe_bin" \
+            --output-root "$RUNNER_TEMP/replay-recorded"
+      - name: Keep the new evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: replay-recorded-evidence
+          path: ${{ runner.temp }}/replay-recorded
+          retention-days: 90

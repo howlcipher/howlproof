@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+Replay HowlBoard's recorded fixes on schedule. The `replay-recorded` job runs
+`scripts/replay_recorded.py`, which replays `HP-SEC-0006` and `HP-SEC-0007` at a
+defective and a fixed revision, and replays current `main` only when those
+controls come out `REGRESSED` and `STILL_FIXED`. It also runs on pull requests
+that change the replay, and keeps new evidence as a 90-day artifact. It covers no
+other finding, artifact or claim.
+
 Let `howlproof replay-fixed` replay findings that need a built, running service.
 `--prepare <executable>` runs once in each revision copy, with the operator's
 permissions, and may add files; a failure, a timeout or a changed revision file is

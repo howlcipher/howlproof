@@ -341,12 +341,67 @@ howlproof replay-fixed \
   `INCONCLUSIVE` (such as a missing or tampered historical bundle, an unrecorded
   finding, or a check that could not run); `2` on usage, path, symlink, or revision
   errors; `4` on target mutation during replay or re-evaluation.
-- The scheduled workflow `.github/workflows/replay-fixed.yml` runs weekly and
-  on `workflow_dispatch` against a self-contained synthetic three-commit Git
-  fixture to verify `STILL_FIXED` (exit `0`), `REGRESSED` (exit `30`), and an
-  unchanged historical ledger and repository. Operators running regression
-  replay against real ledgers supply their own local `--ledger`, `--repo`,
-  `--revision`, and separate `--output-root`.
+
+### What the scheduled job replays
+
+`.github/workflows/replay-fixed.yml` runs weekly, on `workflow_dispatch`, and on
+pull requests that change the replay. It has two jobs:
+
+- A synthetic three-commit fixture checks `replay-fixed` itself: `STILL_FIXED`
+  (exit `0`), `REGRESSED` (exit `30`), and an unchanged ledger and repository.
+- `replay-recorded` replays the `VERIFIED_FIXED` findings of
+  `dogfood/howlboard/ledger.json` (`HP-SEC-0006`, `HP-SEC-0007`) against
+  HowlBoard, using `scripts/replay_recorded.py`.
+
+The script first runs a control: a defective revision (`56246a9`) and a fixed one
+(`82358ff`), with the recorded contract and the HowlFrame 0.1.0 compiler of that
+time. Every finding must be `REGRESSED` at the first and `STILL_FIXED` at the
+second. Otherwise it exits `1`, says that the result for current code means
+nothing, and does not replay current code. It then replays `origin/main` (or
+`--current-revision`) with `dogfood/howlboard/howlproof.current.yaml` and the
+HowlFrame 0.2.0 compiler. `scripts/prepare_howlboard.sh` builds each revision
+and fails on any other compiler version.
+
+The same run works locally. It needs Go, the `dev` extra, Chromium for
+Playwright, and free loopback ports 8080 and 38211. It builds and runs
+HowlBoard's and HowlFrame's code with your permissions.
+
+```bash
+python -m playwright install chromium
+git clone https://github.com/howlcipher/howlboard.git /tmp/howlboard
+git clone https://github.com/howlcipher/howlframe.git /tmp/howlframe
+git -C /tmp/howlframe checkout c79c67d84d2717186f5ed75e236219d139e8761e
+(cd /tmp/howlframe && go build -o /tmp/howlframe-period howlframe.go)
+bash /tmp/howlboard/scripts/install_howlframe.sh
+python scripts/replay_recorded.py \
+  --howlboard /tmp/howlboard \
+  --period-compiler /tmp/howlframe-period \
+  --current-compiler /tmp/howlboard/howlframe_bin \
+  --output-root /tmp/howlproof-replay-recorded
+```
+
+It prints one row per finding and revision, and appends the same text to
+`$GITHUB_STEP_SUMMARY` when that is set. New evidence goes under
+`<output-root>/control` and `<output-root>/current`; the job keeps it for 90 days
+as an artifact, also after a failure.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The controls held and every finding is `STILL_FIXED` at the current revision |
+| `30` | A finding is `REGRESSED` at the current revision |
+| `40` | A finding is `INCONCLUSIVE` at the current revision. This is not a pass |
+| `1` | A control failed, the replayed finding ids are not the ledger's, there is nothing to replay, or the script stopped on an error |
+| `4` | `dogfood/howlboard` changed during the run |
+
+If the current replay ends without a report, the script exits with its code, such
+as `2` for an unknown revision or `4` for a changed target (`1` if that code was
+`0`). A wrong command line exits `2`.
+
+Not covered: any finding or artifact other than these two; any other HowlBoard
+defect, check or claim; and a full evaluation of current HowlBoard. A pass says
+only that these two findings were not raised at that one revision. When HowlBoard
+moves to another compiler release, the job fails until the prepare script knows
+it. Operators replaying their own ledgers use `replay-fixed` directly.
 
 ## Evidence
 

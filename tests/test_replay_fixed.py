@@ -1474,6 +1474,50 @@ def test_workflow_replay_fixed_static_validation():
         _, sep, sha = ref.partition("@")
         assert sep == "@" and PINNED.match(sha), f"action not commit-pinned: {ref}"
 
+    assert triggers["pull_request"] == {
+        "paths": [
+            ".github/workflows/replay-fixed.yml",
+            "scripts/replay_recorded.py",
+            "scripts/prepare_howlboard.sh",
+            "dogfood/howlboard/**",
+            "src/howlproof/regression_replay.py",
+            "src/howlproof/reproduce.py",
+            "src/howlproof/evaluators/web.py",
+            "src/howlproof/evaluators/markup.py",
+            "src/howlproof/config.py",
+            "src/howlproof/engine.py",
+            "src/howlproof/ledger.py",
+            "src/howlproof/service.py",
+            "src/howlproof/target.py",
+        ]
+    }
+    assert set(doc["jobs"]) == {"replay-synthetic", "replay-recorded"}
+    job = doc["jobs"]["replay-recorded"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 20
+    assert "permissions" not in job and "if" not in job
+    steps = job["steps"]
+    assert any(step.get("with", {}).get("python-version") == "3.12" for step in steps)
+    script = "\n".join(step.get("run", "") for step in steps)
+    for needed in (
+        "pip install -e .",
+        "playwright>=1.50",
+        "playwright install --with-deps chromium",
+        "https://github.com/howlcipher/howlboard.git",
+        "https://github.com/howlcipher/howlframe.git",
+        "c79c67d84d2717186f5ed75e236219d139e8761e",
+        "scripts/install_howlframe.sh",
+        "python scripts/replay_recorded.py",
+    ):
+        assert needed in script
+    assert "--depth" not in script
+    upload = steps[-1]
+    assert upload["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    assert upload["if"] == "always()"
+    assert upload["with"]["retention-days"] == 90
+    assert upload["with"]["path"] == "${{ runner.temp }}/replay-recorded"
+    assert '--output-root "$RUNNER_TEMP/replay-recorded"' in script
+
 
 def test_interop_lists_replay_fixed(capsys):
     code = main(["interop", "--json"])
