@@ -467,7 +467,19 @@ class DomInjection(Evaluator):
 
         checks, findings = [], []
         method, _, seed_path = injection.seed_request.partition(" ")
-        with _StaticSite(context.target.workspace / injection.app_root) as site:
+        port = injection.site_port or 0
+        try:
+            site = _StaticSite(context.target.workspace / injection.app_root, port)
+        except OSError as error:
+            return Outcome(
+                checks=[
+                    self.unavailable(
+                        f"the interface could not be served on loopback port {port or '(any)'} "
+                        f"({error}), so no payload was attempted"
+                    )
+                ]
+            )
+        with site:
             for payload in injection.payloads:
                 record: dict[str, Any] = {"payload": payload.model_dump(mode="json")}
                 original: str | None = None
@@ -483,9 +495,15 @@ class DomInjection(Evaluator):
                     )
                     continue
                 seeded = request(
-                    context.service_base_url, method or "POST", seed_path or "/", body={}
+                    context.service_base_url,
+                    method or "POST",
+                    seed_path or "/",
+                    body={},
+                    headers=injection.seed_headers,
                 )
                 record["seed"] = seeded.to_dict()
+                if injection.seed_headers:
+                    record["seed_headers"] = injection.seed_headers
                 try:
                     executed, reached, console = _render_and_probe(
                         sync_playwright,
@@ -516,11 +534,18 @@ class DomInjection(Evaluator):
                     "instance; it proves this value executes, not that every value does"
                 )
                 if not executed and not reached:
+                    seed_failure = ""
+                    if not 200 <= seeded.status < 300:
+                        seed_failure = (
+                            f"; the seed request returned status {seeded.status}"
+                            if seeded.status
+                            else f"; the seed request got no response ({seeded.error})"
+                        )
                     checks.append(
                         self.unavailable(
                             f"{payload.name}: the payload never reached the rendered page, so "
                             "nothing was attempted against the interface and its handling of "
-                            "the payload was neither shown nor ruled out",
+                            f"the payload was neither shown nor ruled out{seed_failure}",
                             suffix=payload.name,
                         )
                     )
@@ -677,25 +702,24 @@ def _render_and_probe(
 
 
 class _StaticSite:
-    """Serve a directory from the workspace so a browser can load the real interface."""
+    """Serve a directory from the workspace so a browser can load the real interface.
 
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.server: ThreadingHTTPServer | None = None
-        self.port = 0
+    The loopback port is bound on construction, so a busy port raises OSError there.
+    Port 0 takes any free one.
+    """
+
+    def __init__(self, root: Path, port: int = 0) -> None:
+        handler = partial(_QuietHandler, directory=str(root))
+        self.server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+        self.port = self.server.server_address[1]
 
     def __enter__(self) -> Self:
-        handler = partial(_QuietHandler, directory=str(self.root))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        self.port = self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         return self
 
     def __exit__(self, *_: object) -> None:
-        if self.server is not None:
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
+        self.server.shutdown()
+        self.server.server_close()
 
     def url(self, page: str) -> str:
         return f"http://127.0.0.1:{self.port}/{page}"

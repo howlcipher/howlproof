@@ -1,0 +1,83 @@
+"""A damaged ledger is named and refused when it is opened, not found halfway through a run."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from howlproof.ledger import LEDGER_SCHEMA, Ledger, LedgerError
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_ledger(root: Path, artifacts: dict[str, Any]) -> None:
+    document = {"schema": LEDGER_SCHEMA, "artifacts": artifacts}
+    (root / "ledger.json").write_text(json.dumps(document), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        [],
+        "text",
+        {"findings": []},
+        {"findings": {"f": "text"}},
+        {"findings": {"f": None}},
+        {"findings": {"f": {"id": "HP-SEC-\udcff"}}},
+        {"findings": {"\udcff": {"id": "HP-SEC-0001"}}},
+        {"findings": {"f": {"history": [{"note": "\ud800"}]}}},
+    ],
+)
+def test_damaged_artifact_is_refused_by_name(tmp_path, record):
+    _write_ledger(tmp_path, {"fixture": record})
+
+    with pytest.raises(LedgerError, match="'fixture'") as raised:
+        Ledger.open(tmp_path)
+
+    message = str(raised.value)
+    assert "\n" not in message
+    message.encode("utf-8")
+
+
+def test_unencodable_artifact_name_is_refused_with_a_printable_message(tmp_path):
+    _write_ledger(tmp_path, {"bad-\udcff": {"findings": {}}})
+
+    with pytest.raises(LedgerError, match="bad-") as raised:
+        Ledger.open(tmp_path)
+
+    str(raised.value).encode("utf-8")
+
+
+@pytest.mark.parametrize("extra", [{"note": "\udcff"}, {"\udcff": 1}, {"a": [{"b": "\ud800"}]}])
+def test_unencodable_text_outside_the_artifacts_is_refused(tmp_path, extra):
+    document = {"schema": LEDGER_SCHEMA, "artifacts": {}, **extra}
+    (tmp_path / "ledger.json").write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LedgerError, match="ledger holds text"):
+        Ledger.open(tmp_path)
+
+
+def test_too_deeply_nested_ledger_is_refused(tmp_path):
+    (tmp_path / "ledger.json").write_text("[" * 200_000, encoding="utf-8")
+
+    with pytest.raises(LedgerError, match="not readable JSON"):
+        Ledger.open(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "artifacts",
+    [{}, {"x": {}}, {"x": {"counters": {}, "findings": {"f": {"id": "HP-SEC-0001 é"}}}}],
+)
+def test_valid_ledger_loads_unchanged(tmp_path, artifacts):
+    _write_ledger(tmp_path, artifacts)
+
+    assert Ledger.open(tmp_path).data["artifacts"] == artifacts
+
+
+@pytest.mark.parametrize("name", ["howlboard", "self"])
+def test_committed_ledger_loads_unchanged(name):
+    root = ROOT / "dogfood" / name
+    stored = json.loads((root / "ledger.json").read_text(encoding="utf-8"))
+
+    assert Ledger.open(root).data == stored

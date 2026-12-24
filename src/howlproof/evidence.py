@@ -39,6 +39,9 @@ REQUIRED_FILES = frozenset(
     }
 )
 
+#: What a credential-shaped value is replaced with in everything a bundle stores.
+REDACTION_MARKER = "[REDACTED]"
+
 SECRET_PATTERNS = (
     r"sk-[A-Za-z0-9_-]{12,}",
     r"gh[pousr]_[A-Za-z0-9_]{12,}",
@@ -190,7 +193,7 @@ def read_scope_file(path: Path, target_root: Path) -> dict[str, Any]:
 
 def redact(text: str) -> str:
     for pattern in SECRET_PATTERNS:
-        text = re.sub(pattern, "[REDACTED]", text)
+        text = re.sub(pattern, REDACTION_MARKER, text)
     return text
 
 
@@ -200,7 +203,7 @@ def scrub(value: Any) -> Any:
         return redact(value)
     if isinstance(value, dict):
         return {
-            scrub(key): "[REDACTED]" if str(key).lower() in SECRET_KEYS else scrub(item)
+            scrub(key): REDACTION_MARKER if str(key).lower() in SECRET_KEYS else scrub(item)
             for key, item in value.items()
         }
     if isinstance(value, list):

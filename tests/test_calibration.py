@@ -120,6 +120,8 @@ def test_unavailable_cases_cannot_count_as_true_negatives(tmp_path):
             return Outcome(checks=[self.unavailable("fixture tool cannot run")])
 
     path, _ = paired_manifest(tmp_path)
+    for name in ("bad", "good"):
+        (tmp_path / name / "README.md").write_text("# Fixture\n", encoding="utf-8")
     registry = Registry()
     registry.register(Unavailable())
     result = calibrate(path, tmp_path / "proof", registry)

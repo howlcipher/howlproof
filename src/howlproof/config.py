@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date
 from enum import Enum
 from pathlib import Path
@@ -23,6 +24,9 @@ from howlproof.model import Adversary, Severity
 MAX_CONFIG_BYTES = 256_000
 
 CONFIG_NAMES = ("howlproof.yaml", "howlproof.yml", ".howlproof.yaml")
+
+#: An HTTP header name (the RFC 9110 token).
+HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
 def _coerce(enum: type[Enum]) -> Any:
@@ -245,12 +249,39 @@ class InjectionConfig(StrictModel):
     seed_request: str = "POST /api/seed"
     settle_ms: int = Field(default=2500, ge=100, le=30_000)
     payloads: list[InjectionPayload] = Field(default_factory=list, max_length=20)
+    site_port: int | None = Field(
+        default=None,
+        ge=1024,
+        le=65535,
+        description="Fixed loopback port for the served interface, for artifacts that accept "
+        "only listed origins. Absent means any free port.",
+    )
+    seed_headers: dict[str, str] = Field(
+        default_factory=dict,
+        max_length=10,
+        description="Headers for the seed request. They are stored in the evidence, so use a "
+        "throwaway value, never a real credential.",
+    )
 
     @field_validator("app_root")
     @classmethod
     def no_parent_escape(cls, value: str) -> str:
         if ".." in Path(value).parts:
             raise ValueError("injection.app_root must not traverse outside the target")
+        return value
+
+    @field_validator("seed_headers")
+    @classmethod
+    def sendable_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        for name, content in value.items():
+            if not HEADER_NAME.fullmatch(name):
+                raise ValueError(f"injection.seed_headers name {name!r} is not an HTTP token")
+            # HTTP headers are sent as Latin-1, so nothing above U+00FF can be sent.
+            if not content.isprintable() or any(ord(char) > 0xFF for char in content):
+                raise ValueError(
+                    f"injection.seed_headers value of {name!r} must be printable Latin-1 "
+                    "without line breaks"
+                )
         return value
 
 

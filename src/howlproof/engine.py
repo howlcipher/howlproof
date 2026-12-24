@@ -194,6 +194,8 @@ def evaluate(
     )
     result["manifest"] = manifest
     result["path"] = str(bundle.path)
+    # Added after sealing: it is for the caller and no part of the evidence or its schema.
+    result["files_read"] = target.reads
     return result
 
 
