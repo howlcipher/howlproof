@@ -2,8 +2,8 @@
 
 "HowlProof emits documents HowlPlane and HowlBoard already read" is a claim, and a
 claim of that shape is exactly what this project exists to be sceptical about. So it
-is tested: every emitted document is validated against a vendored copy of HowlPlane's
-own JSON Schema, which is closed and rejects unknown fields.
+is tested. Each rendered finding, evidence entry and verification plan must match
+HowlPlane's corresponding closed JSON Schema.
 
 Two of the three emitters failed this test when it was first written. Both were fixed.
 """
@@ -15,6 +15,7 @@ import jsonschema
 import pytest
 import yaml
 
+from howlproof.cli import main
 from howlproof.config import read_config
 from howlproof.engine import evaluate
 from howlproof.evaluators import build_registry
@@ -63,8 +64,11 @@ def test_board_evidence_matches_the_evidence_entry_schema(result):
     assert all(entry["agent_id"] == "howlproof" for entry in entries)
 
 
-def test_the_verification_plan_matches_its_schema(result):
-    validate("verification-plan", [verification_plan(result)])
+def test_the_verification_plan_matches_its_schema(result, capsys):
+    assert main(["handoff", str(result["path"]), "--for", "verification-plan"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    validate("verification-plan", [plan])
+    assert plan == verification_plan(result)
 
 
 def test_the_verification_plan_keeps_the_original_status_visible(result):
