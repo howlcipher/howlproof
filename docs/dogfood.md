@@ -116,6 +116,25 @@ a finding disappearing from a later run is not evidence that it was repaired. On
 `verify-fix`, which re-runs the specific evaluator against a changed artifact,
 moves a finding to `VERIFIED_FIXED`.
 
+### Replaying the two fixes
+
+The weekly job `replay-recorded` repeats both `VERIFIED_FIXED` findings. The
+script names them (`HP-SEC-0006`, `HP-SEC-0007`): if the ledger's
+`VERIFIED_FIXED` ids differ from those two, the job fails before it replays
+anything and says which id is missing or new. A control comes first: they must be
+`REGRESSED` at the defective commit `56246a9` and
+`STILL_FIXED` at the fixed commit `82358ff`, or current code is not replayed.
+Current `main` needs its own contract,
+[`howlproof.current.yaml`](../dogfood/howlboard/howlproof.current.yaml), because
+its service now needs a write token, listed page origins and more capabilities.
+The committed bundles and ledger above are only read; new evidence is uploaded as
+a workflow artifact and is not committed here.
+
+It does not cover the other findings, the authority claims above, or anything
+else about current HowlBoard. The
+[README](../README.md#what-the-scheduled-job-replays) has the commands and exit
+codes.
+
 ### Three defects this dogfood found in HowlProof
 
 Pointing the evaluator at a real artifact broke the evaluator in three ways, all

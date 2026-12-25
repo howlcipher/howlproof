@@ -115,7 +115,7 @@ def replay(finding: dict[str, Any], target_root: Path, config: ProofConfig) -> R
     if not asserted:
         return ReplayResult(
             NOT_SUPPORTED,
-            "the reproduction records only setup steps and asserts nothing",
+            "the reproduction asserts nothing that replay can check",
             outcomes,
         )
     if all(step.matched for step in asserted):
@@ -189,7 +189,22 @@ def _run_step(step: dict[str, Any], target: Target, base_url: str) -> StepOutcom
 def _file_probe(
     description: str, payload: dict[str, Any], expect: dict[str, Any], target: Target
 ) -> StepOutcome:
-    path = str(payload.get("path", ""))
+    path = str(payload.get("path") or "")
+    # An empty path is absent everywhere, so it must never count as an observation.
+    if not path:
+        return StepOutcome(
+            description,
+            "file_probe",
+            None,
+            {"note": "no path recorded, so replay has no file to observe"},
+        )
+    if "pointer" in payload:
+        return StepOutcome(
+            description,
+            "file_probe",
+            None,
+            {"note": "the step describes a write that replay never performs"},
+        )
     if "compare_with" in payload:
         other = str(payload["compare_with"])
         if not (target.exists(path) and target.exists(other)):
@@ -268,7 +283,7 @@ def verify_fix(
             "A statement that a defect was fixed is not evidence that it was."
         )
 
-    evaluator_id = _evaluator_of(finding)
+    evaluator_id = _evaluator_of(finding, registry)
     scoped = _scoped_config(
         config, finding, evaluator_id if registry_has(registry, evaluator_id) else ""
     )
@@ -282,21 +297,19 @@ def verify_fix(
     )
     fingerprint = finding.get("fingerprint")
     still = [f for f in result["findings"] if f.get("fingerprint") == fingerprint]
+    relevant = [
+        c
+        for c in result["checks"]
+        if c["check_id"] == evaluator_id or c["check_id"].startswith(evaluator_id + ".")
+    ]
     detail = {
         "run_id": result["run_id"],
         "path": result["path"],
         "previous_tree_digest": recorded_tree_digest,
         "current_tree_digest": current,
         "evaluator": evaluator_id,
-        "checks": [
-            c["check_id"] for c in result["checks"] if c["check_id"].startswith(evaluator_id)
-        ],
+        "checks": [c["check_id"] for c in relevant],
     }
-    relevant = [
-        c
-        for c in result["checks"]
-        if c["check_id"] == evaluator_id or c["check_id"].startswith(evaluator_id + ".")
-    ]
     original = [c for c in relevant if c["check_id"] == finding.get("check_id")]
     target_state = result["target"]
     invalid_target = not target_state.get("tree_digest_after") or target_state.get(
@@ -325,9 +338,19 @@ def verify_fix(
     )
 
 
-def _evaluator_of(finding: dict[str, Any]) -> str:
+def _evaluator_of(finding: dict[str, Any], registry: Registry | None = None) -> str:
     """The evaluator that raised a finding, recovered from its check id."""
-    return ".".join(str(finding.get("check_id", "")).split(".")[:2])
+    raw = finding.get("check_id")
+    check_id = raw if isinstance(raw, str) else ""
+    if registry is not None:
+        matches = [
+            name
+            for name in registry.names()
+            if name and (check_id == name or check_id.startswith(f"{name}."))
+        ]
+        if matches:
+            return max(matches, key=len)
+    return ".".join(check_id.split(".")[:2])
 
 
 def registry_has(registry: Registry, name: str) -> bool:

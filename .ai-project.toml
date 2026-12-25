@@ -1,0 +1,52 @@
+schema_version = 1
+name = "howlproof"
+project_type = ["python", "qa", "verification", "tool"]
+skills = ["python", "quality_assurance", "software_development", "cyber_security"]
+
+[context]
+include = [
+  "src/**/*.py",
+  "tests/**/*.py",
+  "scripts/**/*.py",
+  "pyproject.toml",
+  "howlproof.yaml",
+  "calibration.json",
+  "schemas/**/*.json",
+  "docs/**/*.md",
+  "README.md",
+  ".howlproject",
+]
+exclude = [
+  "**/__pycache__/**",
+  ".venv/**",
+  ".pytest_cache/**",
+  ".mypy_cache/**",
+  ".ruff_cache/**",
+  "dist/**",
+  "build/**",
+  "proof/**",
+  ".howlproof/**",
+  "screenshots/**",
+  ".env",
+  ".coverage",
+]
+
+[commands]
+test = ["pytest", "-q"]
+lint = ["ruff", "check", "src", "tests", "scripts"]
+format_check = ["ruff", "format", "--check", "src", "tests", "scripts"]
+flake8 = ["flake8", "src", "tests", "scripts", "--max-line-length=100", "--extend-ignore=E203,W503"]
+typecheck = ["mypy"]
+security = ["bandit", "-r", "src", "-ll"]
+docs_check = ["python", "scripts/build_evaluator_docs.py", "--check"]
+
+[security]
+capabilities = [
+  "filesystem:repository",
+  "process:project_commands",
+  "browser:project",
+]
+
+[routing]
+implementation = ["claude", "codex"]
+review = ["claude", "gemini"]

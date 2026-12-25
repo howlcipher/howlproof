@@ -7,6 +7,12 @@ it looks for, and once against the same shape built correctly.
 
 import json
 import shutil
+import socket
+import sys
+import threading
+import types
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -430,6 +436,7 @@ def test_prompt_injection_does_not_pass_when_entrypoint_fails(tmp_path, monkeypa
 
     target_dir = tmp_path / "target"
     target_dir.mkdir()
+    (target_dir / "README.md").write_text("# Fixture\n", encoding="utf-8")
     target = Target.prepare(target_dir, tmp_path / "workspace")
     monkeypatch.setattr(
         target,
@@ -452,6 +459,155 @@ def test_prompt_injection_does_not_pass_when_entrypoint_fails(tmp_path, monkeypa
     assert outcome.checks[0].evidence_refs
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"site_port": 1024, "seed_headers": {}},
+        {"site_port": 65535, "seed_headers": {f"X-{n}": "throwaway value" for n in range(10)}},
+        {"seed_headers": {"!#$%&'*+.^_`|~-09Az": "caf\u00e9"}},
+    ],
+)
+def test_injection_site_port_and_seed_headers_are_accepted(fields):
+    from howlproof.config import InjectionConfig
+
+    InjectionConfig.model_validate(fields)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"site_port": 1023},
+        {"site_port": 65536},
+        {"site_port": "8080"},
+        {"seed_headers": {f"X-{n}": "v" for n in range(11)}},
+        {"seed_headers": {"": "v"}},
+        {"seed_headers": {"Bad Name": "v"}},
+        {"seed_headers": {"Name:": "v"}},
+        {"seed_headers": {"X-A\n": "v"}},
+        {"seed_headers": {"X-\u00e9": "v"}},
+        {"seed_headers": {"X-A": "a\r\nX-B: b"}},
+        {"seed_headers": {"X-A": "a\n"}},
+        {"seed_headers": {"X-A": "a\x00"}},
+        {"seed_headers": {"X-A": "\u20ac"}},
+        {"seed_headers": {"X-A": 1}},
+    ],
+)
+def test_injection_site_port_and_seed_headers_limits(fields):
+    from pydantic import ValidationError
+
+    from howlproof.config import InjectionConfig
+
+    with pytest.raises(ValidationError):
+        InjectionConfig.model_validate(fields)
+
+
+def _injection_outcome(tmp_path, monkeypatch, *, seed_status, probe, **fields):
+    """Run web.dom_injection offline: a local seed server and a stand-in for the browser."""
+    from howlproof.config import ProofConfig
+    from howlproof.evaluators import web
+    from howlproof.evidence import Bundle
+
+    playwright = types.ModuleType("playwright")
+    sync_api = types.ModuleType("playwright.sync_api")
+    sync_api.Error = type("Error", (Exception,), {})
+    sync_api.sync_playwright = None
+    monkeypatch.setitem(sys.modules, "playwright", playwright)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    monkeypatch.setattr(web, "_render_and_probe", probe)
+    received = []
+
+    class Seed(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append(dict(self.headers))
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(seed_status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            return
+
+    root = tmp_path / "artifact"
+    (root / "app").mkdir(parents=True)
+    (root / "app" / "index.html").write_text("<p>served interface</p>", encoding="utf-8")
+    (root / "seed.json").write_text('{"name": "a"}', encoding="utf-8")
+    payload = {"name": "p", "file": "seed.json", "pointer": "/name", "value": "<b>x</b>"}
+    config = ProofConfig.model_validate(
+        {
+            "schema_version": 1,
+            "artifact": "fixture",
+            "injection": {"app_root": "app", "payloads": [payload], **fields},
+        }
+    )
+    context = Context(
+        Target.prepare(root, tmp_path / "workspace"),
+        config,
+        Bundle.create(tmp_path / "proof", root),
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Seed)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    context.service_base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    context.service_running = True
+    try:
+        outcome = web.DomInjection().evaluate(context)
+    finally:
+        server.shutdown()
+        server.server_close()
+    return outcome, received, context
+
+
+def test_injection_sends_seed_headers_and_serves_on_the_fixed_port(tmp_path, monkeypatch):
+    with socket.socket() as probe_socket:
+        probe_socket.bind(("127.0.0.1", 0))
+        port = probe_socket.getsockname()[1]
+    served = []
+
+    def probe(_playwright, url, *_):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=5) as response:
+            served.append((url, response.read().decode()))
+        return False, True, []
+
+    outcome, received, context = _injection_outcome(
+        tmp_path,
+        monkeypatch,
+        seed_status=200,
+        probe=probe,
+        site_port=port,
+        seed_headers={"X-Throwaway": "not-a-credential"},
+    )
+    assert served == [(f"http://127.0.0.1:{port}/index.html", "<p>served interface</p>")]
+    assert received[0]["X-Throwaway"] == "not-a-credential"
+    assert outcome.checks[0].status is CheckStatus.VERIFIED
+    record = json.loads((context.bundle.path / outcome.checks[0].evidence_refs[0]).read_text())
+    assert record["seed_headers"] == {"X-Throwaway": "not-a-credential"}
+
+
+def test_injection_busy_site_port_is_unavailable(tmp_path, monkeypatch):
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        outcome, received, _ = _injection_outcome(
+            tmp_path, monkeypatch, seed_status=200, probe=None, site_port=port
+        )
+    assert [check.status for check in outcome.checks] == [CheckStatus.UNAVAILABLE]
+    assert str(port) in outcome.checks[0].reason
+    assert not received
+
+
+@pytest.mark.parametrize(("seed_status", "named"), [(403, True), (302, True), (200, False)])
+def test_injection_names_a_failed_seed_when_the_payload_is_absent(
+    tmp_path, monkeypatch, seed_status, named
+):
+    outcome, _, _ = _injection_outcome(
+        tmp_path, monkeypatch, seed_status=seed_status, probe=lambda *_: (False, False, [])
+    )
+    assert outcome.checks[0].status is CheckStatus.UNAVAILABLE
+    assert (f"seed request returned status {seed_status}" in outcome.checks[0].reason) is named
+
+
 def test_target_cannot_change_while_its_workspace_is_being_copied(tmp_path, monkeypatch):
     root = tmp_path / "artifact"
     root.mkdir()
@@ -466,3 +622,191 @@ def test_target_cannot_change_while_its_workspace_is_being_copied(tmp_path, monk
     monkeypatch.setattr(Target, "_materialise", changing_copy)
     with pytest.raises(TargetError, match="changed"):
         Target.prepare(root, tmp_path / "workspace")
+
+
+def _tool_outcome(
+    tmp_path,
+    monkeypatch,
+    evaluator,
+    files,
+    *,
+    stdout="",
+    stderr="",
+    exit_code=0,
+    timed_out=False,
+    config=None,
+):
+    """Run one evaluator against a stand-in for the tool it starts."""
+    from howlproof.config import ProofConfig
+    from howlproof.evaluators import pyenv
+    from howlproof.evidence import Bundle
+    from howlproof.target import CommandResult
+
+    root = tmp_path / "artifact"
+    root.mkdir()
+    for name, text in files.items():
+        (root / name).write_text(text, encoding="utf-8")
+    context = Context(
+        Target.prepare(root, tmp_path / "workspace"),
+        ProofConfig.model_validate({"schema_version": 1, "artifact": "a", **(config or {})}),
+        Bundle.create(tmp_path / "proof", root),
+        allow_network=True,
+        environment={"tools": {"gofmt": {"available": True}}},
+    )
+
+    def fake(argv, **_):
+        if "-c" in argv:
+            return CommandResult(list(argv), 0, "", "", 1)
+        return CommandResult(list(argv), exit_code, stdout, stderr, 1, timed_out)
+
+    monkeypatch.setattr(context.target, "run", fake)
+    monkeypatch.setattr(pyenv, "provision", lambda _: pyenv.PythonEnv("python", ""))
+    return evaluator.evaluate(context)
+
+
+def _evaluator(name):
+    return build_registry().get(name)
+
+
+_ISSUE = {"test_id": "B307", "issue_text": "eval", "filename": "a.py", "line_number": 1}
+_UNPARSED = [{"filename": f"./bad{n}.py", "reason": "syntax error"} for n in range(4)]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"stdout": "Working... not JSON"}, "not JSON"),
+        ({"stdout": ""}, "not JSON"),
+        ({"stdout": '{"errors": []}'}, "no results list"),
+        ({"stdout": '{"results": []}', "exit_code": 2}, "status 2"),
+        ({"stdout": '{"results": []}', "timed_out": True}, "did not finish"),
+        ({"stdout": json.dumps({"results": [], "errors": _UNPARSED})}, "./bad2.py"),
+    ],
+)
+def test_bandit_without_a_usable_report_is_unavailable(tmp_path, monkeypatch, kwargs, reason):
+    outcome = _tool_outcome(
+        tmp_path, monkeypatch, _evaluator("sast.bandit"), {"a.py": "x = 1\n"}, **kwargs
+    )
+    [check] = outcome.checks
+    assert check.status is CheckStatus.UNAVAILABLE
+    assert reason in check.reason
+    assert "./bad3.py" not in check.reason
+
+
+@pytest.mark.parametrize("errors", [[], _UNPARSED])
+def test_bandit_findings_name_the_files_it_did_not_parse(tmp_path, monkeypatch, errors):
+    outcome = _tool_outcome(
+        tmp_path,
+        monkeypatch,
+        _evaluator("sast.bandit"),
+        {"a.py": "x = 1\n"},
+        stdout=json.dumps({"results": [_ISSUE], "errors": errors}),
+        exit_code=1,
+    )
+    [check] = outcome.checks
+    assert check.status is CheckStatus.FAILED
+    assert len(check.detail.get("unread", [])) == len(errors)
+    assert ("could not parse" in check.limitation) is bool(errors)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_real_bandit_report_is_read_for_many_files(tmp_path, monkeypatch, broken):
+    """Above fifty files bandit draws a progress bar unless it is told to be quiet."""
+    pytest.importorskip("bandit")
+    from howlproof.config import ProofConfig
+    from howlproof.evaluators import pyenv
+    from howlproof.evidence import Bundle
+
+    root = tmp_path / "artifact"
+    root.mkdir()
+    for number in range(60):
+        (root / f"m{number}.py").write_text("x = 1\n", encoding="utf-8")
+    if broken:
+        (root / "bad.py").write_text("def (:\n", encoding="utf-8")
+    context = Context(
+        Target.prepare(root, tmp_path / "workspace"),
+        ProofConfig.model_validate({"schema_version": 1, "artifact": "a"}),
+        Bundle.create(tmp_path / "proof", root),
+    )
+    monkeypatch.setattr(pyenv, "provision", lambda _: pyenv.PythonEnv(sys.executable, ""))
+    [check] = _evaluator("sast.bandit").evaluate(context).checks
+    expected = CheckStatus.UNAVAILABLE if broken else CheckStatus.VERIFIED
+    assert check.status is expected, check.reason
+
+
+_REQUIREMENTS = {"requirements.txt": "x\n"}
+_SKIPPED = {"name": "private", "skip_reason": "not found on PyPI"}
+_EDITABLE = {"name": "me", "skip_reason": "distribution marked as editable"}
+_VULNERABLE_DEP = {"name": "old", "vulns": [{"id": "X"}]}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status", "unread"),
+    [
+        ({"stdout": "not JSON"}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": "", "exit_code": 1}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": "{}"}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": '{"dependencies": []}', "exit_code": 1}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": json.dumps({"dependencies": [_SKIPPED]})}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": json.dumps({"dependencies": [_EDITABLE]})}, CheckStatus.VERIFIED, 0),
+        (
+            {"stdout": json.dumps({"dependencies": [_SKIPPED, _VULNERABLE_DEP]}), "exit_code": 1},
+            CheckStatus.FAILED,
+            1,
+        ),
+    ],
+)
+def test_pip_audit_report_that_cannot_be_read_is_not_clean(
+    tmp_path, monkeypatch, kwargs, status, unread
+):
+    outcome = _tool_outcome(
+        tmp_path, monkeypatch, _evaluator("deps.audit"), _REQUIREMENTS, **kwargs
+    )
+    [check] = outcome.checks
+    assert check.status is status, check.reason
+    assert len(check.detail.get("unread", [])) == unread
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status", "unread"),
+    [
+        ({"exit_code": 2, "stderr": "bad.go:1:1: expected 'package'"}, "UNAVAILABLE", 0),
+        ({"timed_out": True, "exit_code": 124}, "UNAVAILABLE", 0),
+        ({"exit_code": 2, "stdout": "a.go\n", "stderr": "bad.go:1:1: expected"}, "FAILED", 1),
+        ({"stdout": "a.go\n"}, "FAILED", 0),
+        ({}, "VERIFIED", 0),
+    ],
+)
+def test_gofmt_that_could_not_read_the_source_is_not_clean(
+    tmp_path, monkeypatch, kwargs, status, unread
+):
+    outcome = _tool_outcome(
+        tmp_path, monkeypatch, _evaluator("go.fmt"), {"go.mod": "module a\n"}, **kwargs
+    )
+    [check] = outcome.checks
+    assert check.status.value == status, check.reason
+    assert len(check.detail.get("unread", [])) == unread
+    if status == "UNAVAILABLE" and not kwargs.get("timed_out"):
+        assert "bad.go" in check.reason
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status"),
+    [
+        ({"stdout": "use --force", "exit_code": 1}, CheckStatus.UNAVAILABLE),
+        ({"timed_out": True, "exit_code": 124, "stdout": "--yes"}, CheckStatus.UNAVAILABLE),
+        ({"stdout": "use --force"}, CheckStatus.VERIFIED),
+        ({"stdout": "no guard", "exit_code": 1}, CheckStatus.FAILED),
+    ],
+)
+def test_help_that_failed_does_not_show_a_guard(tmp_path, monkeypatch, kwargs, status):
+    outcome = _tool_outcome(
+        tmp_path,
+        monkeypatch,
+        _evaluator("cli.destructive"),
+        {"tool.txt": "x"},
+        config={"cli": {"command": ["tool"], "destructive_subcommands": ["rm"]}},
+        **kwargs,
+    )
+    [check] = outcome.checks
+    assert check.status is status, check.reason

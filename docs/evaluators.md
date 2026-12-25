@@ -16,7 +16,7 @@ tooling is absent, and attaches to each result a statement of what the check doe
 | --- | --- | --- | --- | --- |
 | `api.concurrency` | v1 | Challenge response identifier uniqueness under concurrent create requests. | nothing extra | api |
 | `cli.contract` | v1 | Misuse the artifact's command line the way a tired operator would. | nothing extra | code, default |
-| `go.fmt` | v1 | gofmt reports by printing names, so exit status alone would be misleading. | `gofmt` | code, default, go |
+| `go.fmt` | v2 | gofmt reports by printing names, so exit status alone would be misleading. | `gofmt` | code, default, go |
 | `go.test` | v1 | Run the artifact's own Go tests. | `go` | code, default, go |
 | `go.vet` | v1 | Run go vet over the artifact's Go source. | `go` | code, default, go |
 | `http.abuse` | v1 | Malformed, oversized and unexpected requests must fail cleanly and leave it alive. | nothing extra | api, default |
@@ -33,10 +33,10 @@ tooling is absent, and attaches to each result a statement of what the check doe
 | Check | Version | What it does | Needs | Profiles |
 | --- | --- | --- | --- | --- |
 | `ci.supplychain` | v1 | Read the build pipeline as an attack surface: pinning, triggers, permissions, injection. | nothing extra | default, release, security |
-| `deps.audit` | v1 | pip-audit against the artifact's own resolved environment. | `python3` | default, python, security |
+| `deps.audit` | v2 | pip-audit against the artifact's own resolved environment. | `python3` | default, python, security |
 | `http.authz` | v1 | Send requests the artifact is documented to refuse, and check that it refuses. | nothing extra | api, default, security |
-| `markup.escaping` | v2 | Check that the artifact's escaping is adequate for the context each value lands in. | nothing extra | default, security, web |
-| `sast.bandit` | v1 | bandit over the artifact's own Python source. | `python3` | default, python, security |
+| `markup.escaping` | v3 | Check that the artifact's escaping is adequate for the context each value lands in. | nothing extra | default, security, web |
+| `sast.bandit` | v2 | bandit over the artifact's own Python source. | `python3` | default, python, security |
 | `secrets.scan` | v1 | Look for credential-shaped strings the artifact carries in the open. | nothing extra | default, security |
 | `web.dom_injection` | v1 | Place an authored payload in data the artifact renders, then watch a real browser. | `playwright` | default, security, web |
 
@@ -66,7 +66,7 @@ tooling is absent, and attaches to each result a statement of what the check doe
 
 | Check | Version | What it does | Needs | Profiles |
 | --- | --- | --- | --- | --- |
-| `cli.destructive` | v1 | Destructive operations should be hard to reach by accident. | nothing extra | default, documentation |
+| `cli.destructive` | v2 | Destructive operations should be hard to reach by accident. | nothing extra | default, documentation |
 | `docs.claims` | v1 | Collect the artifact's absolute claims so each one can be answered with evidence. | nothing extra | default, documentation |
 | `publication.manifest.consistency` | v1 | Check consistency between MANIFEST.json and disk files. | nothing extra | publication |
 | `publication.package.integrity` | v1 | Check structural integrity of publication packages. | nothing extra | publication |

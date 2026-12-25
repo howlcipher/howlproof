@@ -66,6 +66,7 @@ def create_service(behavior):
 def test_concurrency_checks_real_parallel_responses(tmp_path, behavior, status, findings):
     root = tmp_path / "target"
     root.mkdir()
+    (root / "README.md").write_text("# Fixture\n", encoding="utf-8")
     config = ProofConfig.model_validate(
         {
             "schema_version": 1,

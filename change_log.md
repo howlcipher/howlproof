@@ -2,6 +2,111 @@
 
 ## Unreleased
 
+Stop reading a tool's missing answer as a clean one. `sast.bandit`, `deps.audit`,
+`go.fmt` and `cli.destructive`, now version 2, are `UNAVAILABLE` when their tool
+gave no readable report or left input out. Before, that counted as clean, and above
+fifty files bandit's report was never readable. `replay-fixed` sets a recorded text
+search aside when it also matches the commit that verified the fix, so a password
+replaced by a placeholder no longer reads as `REGRESSED`. `SIGTERM` and `SIGHUP`
+clean up as Ctrl-C does. `markup.escaping` follows `let`, `var`, helper functions,
+aliases and block scope, counts what stands in a replacement only for characters
+that its pattern can match, and reads large minified files in linear time. A ledger
+with malformed `counters` is refused, `scripts/replay_recorded.py` fails when another
+ledger below `dogfood/` holds a `VERIFIED_FIXED` finding, and its workflow runs on
+every change of the source.
+
+Fix six cases where replay or `markup.escaping` said more than the evidence
+showed. The evaluator, now version 3, counts only entities in the string literals
+of an escaper's own definition and of what it names in the same file, so a comment,
+a regular expression or the next function no longer counts. An escaper that no declared
+source defines makes the check `UNAVAILABLE`, and keeps a replay from reporting
+`STILL_FIXED` even when other recorded findings keep the check `FAILED`.
+`replay-fixed` replays the directory that was evaluated, not the whole
+repository, and `target.json` records it as `git_prefix`. `--output-root` in any
+work tree of the repository, and a ledger finding with a field of the wrong kind,
+are refused with exit `2`. The weekly job names `HP-SEC-0006` and `HP-SEC-0007`
+and fails when the ledger's `VERIFIED_FIXED` ids differ.
+
+Report `STILL_FIXED` from `howlproof replay-fixed` only when the check saw the
+finding's file. A file the check did not read, read only in part, or that holds a
+NUL byte is `INCONCLUSIVE`, and so is a file that is gone unless the verified fix
+removed it. A recorded contract with redacted values now needs `--config`.
+`--output-root` inside the work tree or Git directory that holds `--repo`, and a
+badly shaped ledger, are refused with exit `2`. The result of `evaluate` gains
+`files_read`, which is not written to the evidence bundle.
+
+Replay HowlBoard's recorded fixes on schedule. The `replay-recorded` job runs
+`scripts/replay_recorded.py`, which replays `HP-SEC-0006` and `HP-SEC-0007` at a
+defective and a fixed revision, and replays current `main` only when those
+controls come out `REGRESSED` and `STILL_FIXED`. It also runs on pull requests
+that change the replay, and keeps new evidence as a 90-day artifact. It covers no
+other finding, artifact or claim.
+
+Let `howlproof replay-fixed` replay findings that need a built, running service.
+`--prepare <executable>` runs once in each revision copy, with the operator's
+permissions, and may add files; a failure, a timeout or a changed revision file is
+`INCONCLUSIVE`. A finding file that is then a symlink or too large to copy is
+`INCONCLUSIVE` too. The `injection` contract gains `site_port` and `seed_headers`,
+and `web.dom_injection` names a failed seed request's status when the payload did
+not reach the page.
+
+Tie `howlproof replay-fixed` verdicts to the evidence. A historical bundle whose
+recorded commit is missing from `--repo`, or that records none, is
+`INCONCLUSIVE`. A check that still fails only for findings the same bundle
+records separately is `STILL_FIXED` and lists them in `other_open_findings`; an
+unrecorded finding stays `INCONCLUSIVE`. Evaluators with three-part ids, such as
+`publication.manifest.consistency`, are now found. Reproduction steps with no
+file path, or describing a write, no longer count as observing anything.
+
+Fix ignored targets in `howlproof evaluate`. A directory that an enclosing
+repository ignores was read as empty and could return `PROVEN`; its files are now
+read and no commit is recorded. A target in which no file is found is now refused
+with exit `2`, which also applies to `reproduce` and `verify-fix`.
+
+Harden how `howlproof replay-fixed` materializes a revision. It now writes raw
+blobs from `git ls-tree` and `git cat-file`, not `git archive`, so export
+attributes and replace refs cannot hide a file and target repository filters do
+not run. Symlinks and submodules are listed in the new `materialized` report
+field. A revision that cannot be materialized, or a finding whose file was not
+seen, is `INCONCLUSIVE`; that includes a build output that Git does not hold.
+Other revisions are still replayed, and a report is written when replay stops on
+an error. An enclosing repository's ignore rules no
+longer apply to the copy, and symlinks directly under `/` are accepted.
+
+Refresh the three vendored HowlPlane schemas and pin CLI integration to
+`4aaab9b2b282e2d89e10b789a5b2644f73ea2ebf` (`v0.2.0`). The v1 schemas add
+optional `criterion` on review findings, five evidence entry actions and optional
+`metadata` and `timeout_seconds` on verification plan steps. Validate the JSON
+verification plan emitted by the CLI alongside rendered findings and evidence
+entries. HowlProof's emitted fields and advisory authority are unchanged.
+
+Add `howlproof replay-fixed` (`src/howlproof/regression_replay.py`) to replay
+`VERIFIED_FIXED` findings from a read-only historical ledger against selected
+local Git revisions materialized into fresh temporary directories, emitting
+`howlproof.replay_fixed/v1` (`authority: ADVISORY`) strictly under a separate
+`--output-root` without mutating historical bundles, `ledger.json`, or the target
+repository. Refuses path overlaps, symlinks (except one directly under `/`), and
+invalid revisions (exit `2`), flags target mutation during replay or
+re-evaluation (exit `4`), distinguishes `STILL_FIXED` (exit `0`), `REGRESSED`
+(exit `30`), and `INSUFFICIENT_EVIDENCE` / `INCONCLUSIVE` on missing, tampered,
+or non-verified checks (exit `40`). Updates `howlproof interop --json` to list
+`replay-fixed` and adds commit-pinned `.github/workflows/replay-fixed.yml`
+exercising a synthetic multi-revision fixture on a weekly schedule and manual
+dispatch.
+
+Add the portable repository-root HowlPlane project manifest (`.ai-project.toml`,
+`schema_version = 1`) declaring HowlProof's context globs, secret and artifact exclusions,
+argv-array CI commands, `ai.capability/v1` capability set, and routing preferences, along
+with contract tests in `tests/test_project_manifest.py`.
+
+Fix `_evaluator_of()` in `howlproof.reproduce` to resolve multi-segment evaluator IDs (such
+as three-segment `publication.*` evaluators) by selecting the longest exact or dot-delimited
+prefix match from `registry.names()`, falling back to the legacy two-segment split only when
+no registered evaluator matches or no registry is supplied. Pass the registry from
+`verify_fix()` so rerunning a three-segment evaluator finding scopes to that evaluator and
+reaches `VERIFIED_FIXED` when repaired instead of falling back to `default` and returning
+`RETESTED`.
+
 Add `docs/signed_evidence_reconciliation.md`, which checks the archived signed-evidence
 roadmap claims against the current signing, scope and ingestion contracts. It marks which
 claims are shipped and tested, shipped within stated limits, unverified adoption,

@@ -71,6 +71,11 @@
     },
     "resolution_reason": {
       "type": ["string", "null"]
+    },
+    "criterion": {
+      "type": ["string", "null"],
+      "pattern": "^(AC[1-9][0-9]*|none)$",
+      "description": "The acceptance criterion the finding concerns (AC1, AC2, ...), or none for work the task did not ask for."
     }
   },
   "required": [

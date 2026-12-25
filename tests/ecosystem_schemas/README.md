@@ -1,9 +1,10 @@
 # Vendored ecosystem schemas
 
-Copied from `howlcipher/howlplane` revision
-`b633199aff0ddd71f3ea3639d14e63c2e7a0c499` (`verification-plan`, `review-finding`,
-`evidence-entry`). `tests/test_handoff.py` validates emitted documents against these
-independent schemas.
+The `review-finding`, `evidence-entry` and `verification-plan` schemas are verbatim
+copies from `howlcipher/howlplane` at reviewed revision
+`4aaab9b2b282e2d89e10b789a5b2644f73ea2ebf` (`v0.2.0`). `tests/test_handoff.py`
+validates the rendered findings, evidence entries and verification plan against
+these schemas.
 
 `howl.claim_bundle.v1.schema.json` is vendored from `howlcipher/howldream`
 (`howl.claim_bundle/v1` envelope). `tests/test_claim_bundle_schema.py` validates
