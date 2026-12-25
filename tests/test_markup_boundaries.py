@@ -1,6 +1,7 @@
 """Nearby escape calls cannot sanitize a different HTML construction statement."""
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 import pytest
 
 from howlproof.cli import main
-from howlproof.evaluators.markup import _unescaped_sinks
+from howlproof.evaluators.markup import _definitions, _lex, _unescaped_sinks
 
 CONFIG = SimpleNamespace(sink_functions=["setHTML", "innerHTML"], escape_functions=["esc"])
 
@@ -303,3 +304,314 @@ def test_assignment_ignores_later_escape_statement():
 def test_quoted_escaped_quote_does_not_end_literal():
     source = 'setHTML("<b>quoted\\";" + user + "</b>");'
     assert len(_unescaped_sinks("view.js", source, CONFIG)) == 1
+
+
+_USE = "const h = `<a onclick=\"pick('${esc(name)}')\">x</a>`;\n"
+_SQ = '"\'":"&#39;"'
+_LOOKUP = "function esc(s){return s.replace(/'/g,m=>entityMap[m])}\n"
+_HELPED = 'const esc = v => escapeHtml(v ?? "");\n'
+_HELPER = "function escapeHtml(s){return s.replace(/'/g,'&#39;')}\n"
+_HANDLEBARS = (
+    'const escape = {"\'": "&#x27;"};\nconst badChars = /[&<>"\'`=]/g;\n'
+    "function escapeChar(chr){return escape[chr];}\n"
+    "function esc(s){return s.replace(badChars, escapeChar)}\n"
+)
+_NARROW = "const M={" + _SQ + '};function esc(s){return s.replace(/[&<>"]/g,c=>M[c])}\n'
+_WIDE = _NARROW.replace('[&<>"]', "[&<>\"']")
+_PY_HELPED = (
+    "def esc(s):\n    return _quote(s)\n\ndef _quote(s):\n    return s.replace(\"'\", '&#39;')\n"
+)
+_HOWL_HELPED = '(defun esc (s) (quote_it s))\n(defun quote_it (s) (str_replace s "\'" "&#39;"))\n'
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("view.js", "var entityMap={" + _SQ + "}; " + _LOOKUP + _USE),
+        ("view.js", "let entityMap={" + _SQ + "}; " + _LOOKUP + _USE),
+        ("view.js", _HELPED + _HELPER + _USE),
+        ("view.js", _HANDLEBARS + _USE),
+        (
+            "view.js",
+            _HELPED
+            + "const escapeHtml = s => deep(s);\n"
+            + _HELPER.replace("escapeHtml", "deep")
+            + _USE,
+        ),
+        (
+            "view.js",
+            "function a(s){return b(s)}\nfunction b(s){return s ? a(s) : c(s)}\n"
+            "function c(s){return s.replace(/'/g,'&#39;')}\nconst esc = v => a(v);\n" + _USE,
+        ),
+        ("view.py", _PY_HELPED + _PY_CALL),
+        ("view.howl", _HOWL_HELPED + _HOWL_CALL),
+        (
+            "view.js",
+            "const t={" + _SQ + "};function esc(e){return e.replace(/'/g,r=>t[r])}"
+            "function b(){const t=1;return t}\n" + _USE,
+        ),
+        (
+            "view.js",
+            "const t=1;\nfunction wrap(){\n  const t={" + _SQ + "};\n"
+            "  function esc(e){return e.replace(/'/g,r=>t[r])}\n}\n" + _USE,
+        ),
+        (
+            "view.ts",
+            "export const esc = <T,>(s: T): string => String(s).replace(/'/g, '&#39;');\n" + _USE,
+        ),
+        (
+            "view.ts",
+            "export const esc = <T, U extends string>(a: T, b: U): string => "
+            "String(a).replace(/'/g, '&#39;');\n" + _USE,
+        ),
+        ("view.js", _WIDE + _USE),
+        (
+            "view.js",
+            "const M={" + _SQ + "};const re=/['<]/g;\n"
+            "function esc(s){return s.replaceAll(re,c=>M[c])}\n" + _USE,
+        ),
+        (
+            "view.js",
+            "const M={" + _SQ + "};\n"
+            "function esc(s){return [...s.replace(/x/g, '')].map(c=>M[c] ?? c).join('')}\n" + _USE,
+        ),
+        (
+            "view.js",
+            "const APOS = '&#39;';\n"
+            'function esc(s){return s.replace(/[&<>"]/g, amp).split("\'").join(APOS)}\n' + _USE,
+        ),
+        (
+            "view.js",
+            "const M={" + _SQ + "};\n"
+            "function esc(s){return s.replace(/(?<n>')/g,c=>M[c])}\n" + _USE,
+        ),
+    ],
+    ids=[
+        "var-map",
+        "let-map",
+        "helper",
+        "handlebars",
+        "helper-of-helper",
+        "cyclic-helpers",
+        "python-helper",
+        "lisp-helper",
+        "unrelated-local-of-the-same-name",
+        "inner-block-wins",
+        "generic-arrow",
+        "generic-arrow-two-parameters",
+        "map-the-pattern-reaches",
+        "map-reached-by-a-named-pattern",
+        "map-used-without-a-pattern",
+        "string-constant-beside-a-narrow-pattern",
+        "pattern-python-cannot-compile",
+    ],
+)
+def test_what_the_escaper_reaches_counts(tmp_path, capsys, name, source):
+    check, findings = _evaluate(tmp_path, capsys, {name: source})
+
+    assert (check["status"], findings) == ("VERIFIED", [])
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [
+        ("view.js", 'var entityMap={"a":"b"}; ' + _LOOKUP + _USE),
+        ("view.js", _HELPED + _HELPER.replace("'&#39;'", "'x'") + _USE),
+        ("view.js", _HANDLEBARS.replace("&#x27;", "x") + _USE),
+        ("view.js", _HANDLEBARS.replace("\"'`=]", '"`=]') + _USE),
+        ("view.js", "const esc = v => window.util.escapeHtml(v);\n" + _HELPER + _USE),
+        ("view.js", "function esc(s, escapeHtml){return escapeHtml(s)}\n" + _HELPER + _USE),
+        ("view.ts", "const esc = (escapeHtml: F): string => escapeHtml(name);\n" + _HELPER + _USE),
+        (
+            "view.js",
+            "function a(s){return b(s)}\nfunction b(s){return a(s)}\n"
+            "const esc = v => a(v);\n" + _USE,
+        ),
+        ("view.js", _HELPED + "function other(){\n" + _HELPER + "}\n" + _USE),
+        (
+            "view.js",
+            "const t={" + _SQ + "};\nfunction wrap(){\n  const t=1;\n"
+            "  function esc(e){return e.replace(/'/g,r=>t[r])}\n}\n" + _USE,
+        ),
+        (
+            "view.js",
+            "const t={"
+            + _SQ
+            + "};const t=1;function esc(e){return e.replace(/'/g,r=>t[r])}\n"
+            + _USE,
+        ),
+        ("view.ts", "export const esc = <T,>(s: T): string => String(s), q = '&#39;';\n" + _USE),
+        ("view.js", _NARROW + _USE),
+        ("view.js", _NARROW.replace("{" + _SQ + "}", 'new Map([["\'","&#39;"]])') + _USE),
+        (
+            "view.js",
+            "const M={" + _SQ + "};const re=/[&<>]/g;\n"
+            "function esc(s){return s.replace(re,c=>M[c])}\n" + _USE,
+        ),
+        (
+            "view.js",
+            "const M={" + _SQ + "};\n"
+            "const look = s => s.replace(/[&<>]/g,c=>M[c]);\nconst esc = s => look(s);\n" + _USE,
+        ),
+    ],
+    ids=[
+        "var-map",
+        "helper",
+        "handlebars",
+        "handlebars-pattern",
+        "property-of-a-library",
+        "parameter-hides-helper",
+        "typed-arrow-parameter-hides-helper",
+        "cyclic-helpers",
+        "helper-in-another-block",
+        "inner-block-wins",
+        "two-in-one-block",
+        "after-a-generic-arrow",
+        "map-the-pattern-misses",
+        "new-map-the-pattern-misses",
+        "named-pattern-misses",
+        "helper-pattern-misses",
+    ],
+)
+def test_what_the_escaper_does_not_reach_does_not_count(tmp_path, capsys, name, source):
+    check, findings = _evaluate(tmp_path, capsys, {name: source})
+
+    assert check["status"] == "FAILED"
+    assert [row["rule"] for row in findings] == ["markup.escaper_context_mismatch"]
+
+
+def test_a_large_minified_file_is_read_in_linear_time():
+    def seconds(count: int) -> float:
+        source = "".join(f"const t={{a:{i}}};" for i in range(count)) + "".join(
+            "function esc(s){return t[s]}" for _ in range(count * 2 // 5)
+        )
+        source += 'x="padding";' * (count * 25)
+        started = time.process_time()
+        assert len(_definitions(_lex("a.js", source), "esc")) == count * 2 // 5
+        return time.process_time() - started
+
+    small, large = seconds(1250), seconds(5000)
+
+    assert large < 8 * small + 1
+
+
+_ENTRIES = '{"&":"&amp;","\'":"&#39;"}'
+_LOCAL = "function esc(s){const map=%s; return s.replace(%s,m=>map[m])}\n"
+_NAMELESS = "function esc(s){return s.replace(%s, c => (%s[c]))}\n"
+_BREAKS = (
+    "const M=" + _ENTRIES + ";\n%sconst esc=s=>[...s].map(c=>M[c]||c).join('').replace(/\\n/g,%s)\n"
+)
+_PY_TAKEN = 'text = "it&#39;s"\n\ndef esc(s):\n%s\n    return text\n\n'
+_PY_MAP = "import re\n_M=" + _ENTRIES + "\n\n"
+_PY_COMPILED = '_R=re.compile("%s")\ndef esc(s):\n    return _R.sub(lambda m:_M[m[0]], s)\n\n'
+_PY_SUB = 'def esc(s):\n    return re.sub("%s", lambda m: _M[m[0]], s)\n\n'
+_PY_NAMED = (
+    'def _one(m):\n    return _M[m[0]]\n\ndef esc(s):\n    return re.sub(r"%s", _one, s)\n\n'
+)
+_PY_INSIDE = (
+    "import re\ndef esc(s):\n    table = " + _ENTRIES + "\n"
+    '    return re.sub("%s", lambda m: table[m[0]], s)\n\n'
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "expected"),
+    [
+        ("view.js", _LOCAL % (_ENTRIES, '/[&<>"]/g'), "FAILED"),
+        ("view.js", _LOCAL % (_ENTRIES, "/[&<>\"']/g"), "VERIFIED"),
+        ("view.js", _LOCAL.replace(";", "\n") % (_ENTRIES, "/[&']/g"), "VERIFIED"),
+        ("view.js", _NAMELESS % ('/[&<>"]/g', _ENTRIES), "FAILED"),
+        ("view.js", _NAMELESS % ("/[&<>\"']/g", _ENTRIES), "VERIFIED"),
+        ("view.js", _BREAKS % ("", '()=>"<br>"'), "VERIFIED"),
+        ("view.js", _BREAKS % ('const BR="<br>";\n', "BR"), "VERIFIED"),
+        ("view.js", _BREAKS.replace("M[c]||c", "c") % ("", '()=>"<br>"'), "FAILED"),
+        ("view.py", _PY_TAKEN % '    text = s.replace("&","&amp;")' + _PY_CALL, "FAILED"),
+        ("view.py", _PY_TAKEN % "    for text in s:\n        pass" + _PY_CALL, "FAILED"),
+        ("view.py", _PY_TAKEN % "    with s as text:\n        pass" + _PY_CALL, "FAILED"),
+        ("view.py", _PY_TAKEN % "    if (text := s):\n        pass" + _PY_CALL, "FAILED"),
+        ("view.py", _PY_TAKEN % "    other = s" + _PY_CALL, "VERIFIED"),
+        ("view.py", _PY_MAP + _PY_COMPILED % "[&<]" + _PY_CALL, "FAILED"),
+        ("view.py", _PY_MAP + _PY_COMPILED % "[&']" + _PY_CALL, "VERIFIED"),
+        ("view.py", _PY_MAP + _PY_SUB % "[&<]" + _PY_CALL, "FAILED"),
+        ("view.py", _PY_MAP + _PY_SUB % "[&']" + _PY_CALL, "VERIFIED"),
+        ("view.py", _PY_MAP + _PY_NAMED % "[&<]" + _PY_CALL, "FAILED"),
+        ("view.py", _PY_MAP + _PY_NAMED % "[&']" + _PY_CALL, "VERIFIED"),
+        ("view.py", _PY_INSIDE % "[&<]" + _PY_CALL, "FAILED"),
+        ("view.py", _PY_INSIDE % "[&']" + _PY_CALL, "VERIFIED"),
+    ],
+    ids=[
+        "local-map-missed",
+        "local-map-reached",
+        "local-map-without-semicolon",
+        "nameless-map-missed",
+        "nameless-map-reached",
+        "unrelated-replace",
+        "unrelated-replace-named",
+        "unrelated-replace-without-the-map",
+        "python-local",
+        "python-loop-name",
+        "python-with-name",
+        "python-walrus",
+        "python-module-value",
+        "compiled-sub-missed",
+        "compiled-sub-reached",
+        "re-sub-missed",
+        "re-sub-reached",
+        "named-replacement-missed",
+        "named-replacement-reached",
+        "python-local-map-missed",
+        "python-local-map-reached",
+    ],
+)
+def test_an_entry_counts_only_where_it_can_be_reached(tmp_path, capsys, name, source, expected):
+    call = "" if name.endswith(".py") else _USE
+
+    check, _ = _evaluate(tmp_path, capsys, {name: source + call})
+
+    assert check["status"] == expected
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        "window.util.esc",
+        "util.escapeHtml",
+        'require("./util").esc',
+        "escapeHtml",
+    ],
+)
+@pytest.mark.parametrize(("quote", "expected"), [("'", "VERIFIED"), ("&", "FAILED")])
+def test_an_alias_stands_for_what_it_names(tmp_path, capsys, alias, quote, expected):
+    function = alias.rsplit(".", 1)[-1]
+    library = f"function {function}(s){{return s.replace(/{quote}/g,'&#39;')}}\n"
+    files = {"view.js": f"const esc = {alias};\n" + _USE, "lib.js": library}
+
+    check, _ = _evaluate(tmp_path, capsys, files)
+
+    assert check["status"] == expected
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"lib.js": "const esc = window.util.esc;\n"}, "FAILED"),
+        ({"lib.js": "const esc = a.other;\n", "lib2.js": "const other = b.esc;\n"}, "FAILED"),
+        (
+            {
+                "lib.js": "const esc = a.other;\n",
+                "lib2.js": "const other = b.esc;\n",
+                "lib3.js": _STRONG,
+            },
+            "VERIFIED",
+        ),
+        ({"lib.js": _STRONG, "lib2.js": _WEAK}, "FAILED"),
+        ({"lib.js": "function esc(s){return s}\n", "lib2.js": _STRONG}, "FAILED"),
+    ],
+    ids=["nothing-named", "circle", "circle-with-an-end", "one-weak", "one-empty"],
+)
+def test_aliases_are_followed_to_every_definition(tmp_path, capsys, files, expected):
+    view = "const esc = window.util.esc;\n" + _USE
+
+    check, _ = _evaluate(tmp_path, capsys, {"view.js": view, **files})
+
+    assert check["status"] == expected

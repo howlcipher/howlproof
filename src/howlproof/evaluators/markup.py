@@ -11,8 +11,12 @@ actually handles, then finds interpolations whose context needs more than that.
 
 from __future__ import annotations
 
+import ast
 import re
-from dataclasses import dataclass
+import warnings
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any
 
 from howlproof.model import (
@@ -49,6 +53,51 @@ LISP_SUFFIXES = (".howl", ".lisp", ".lsp", ".cl", ".el", ".clj", ".cljs", ".scm"
 BODY_WINDOW = 2000
 ATTRIBUTE_WINDOW = 400
 STRING_WINDOW = 300
+#: What declares a name, per dialect. Lisp definitions and Python module names are global.
+DECLARATIONS = {
+    "c": re.compile(
+        r"(?<![\w$.])(?:(?P<value>const|let|var)\s+|function(?:\s*\*\s*|\s+))"
+        r"(?P<name>[A-Za-z_$][\w$]*)"
+    ),
+    "python": re.compile(
+        r"(?m)^[ \t]*(?:(?:async[ \t]+)?def[ \t]+(?=[A-Za-z_])|(?P<value>(?=[A-Za-z_])))"
+        r"(?P<name>\w+)(?(value)[ \t]*(?::[^=\n]+)?=(?!=))"
+    ),
+    "lisp": re.compile(
+        r"\((?:(?P<value>def|defconst|defconstant|defvar|defparameter|const)|defun)\s+"
+        r"(?P<name>[^\s()]+)"
+    ),
+}
+#: A constant holding an object, an array or a Map, from right after its name to its bracket.
+MAP_VALUE = re.compile(
+    r"[^=;]*=\s*(?:Object\.freeze\s*)?(?:\(\s*)?(?:(?=[{\[])|(?:new\s+(?:Weak)?Map|dict)\s*(?=\())"
+)
+#: A first argument that is a name.
+NAMED_ARGUMENT = re.compile(r"([A-Za-z_$][\w$]*)\s*,")
+#: A constant holding a regular expression, up to where that is written.
+PATTERN_VALUE = re.compile(r"[^=;\n]*=\s*(?:re\.compile\(\s*)?")
+STRING_LITERAL = re.compile(r"""[rR]?(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')""")
+REPLACE_CALL = {
+    "c": re.compile(r"\.\s*replace(?:All)?\s*\(\s*"),
+    "python": re.compile(r"(?<![\w.])(?P<object>[A-Za-z_]\w*)\.subn?\(\s*"),
+}
+#: The names a Python function binds other than as parameters.
+PYTHON_LOCALS = (
+    (
+        r"(?:^|[;:])[ \t]*([A-Za-z_]\w*(?:[ \t]*,[ \t]*\w+)*)[ \t]*(?::[^=\n]+)?"
+        r"(?:[-+*/|&^%@]|//|\*\*|<<|>>)?=(?!=)"
+    ),
+    r"\bfor\s+([\w \t,()]+?)\s+in\b",
+    r"\bas\s+([A-Za-z_]\w*)",
+    r"\b([A-Za-z_]\w*)\s*:=",
+)
+#: A definition whose whole value is another name, captured by its last part.
+ALIAS = re.compile(
+    r"\s*(?::[^=;\n]+)?=\s*(?:require\s*\([^()\n]*\)\s*\.\s*|(?:[A-Za-z_$][\w$]*\s*\??\.\s*)*)"
+    r"(?P<last>[A-Za-z_$][\w$]*)[ \t]*(?=;|,|\}|$|\n(?!\s*[.(\[?:&|+*/=-]))"
+)
+#: The bracket of a block that the definition of a name may follow on the same line.
+NEXT_STATEMENT = re.compile(r"\s*[A-Za-z_$]")
 
 
 class MarkupEscaping(Evaluator):
@@ -82,6 +131,7 @@ class MarkupEscaping(Evaluator):
             function: [item for source in lexed for item in _definitions(source, function)]
             for function in markup.escape_functions
         }
+        definitions = _follow_aliases(lexed, definitions)
         coverage = {name: _coverage(found) for name, found in definitions.items() if found}
         issues: list[dict[str, Any]] = []
         unread: list[str] = []
@@ -184,7 +234,10 @@ class _Source:
     """One source file, with a copy that holds only its code.
 
     ``code`` is as long as ``content``, with comments and the insides of string and regular
-    expression literals blanked. ``strings`` spans the insides of the string literals.
+    expression literals blanked. ``strings`` spans the insides of the string literals, in order,
+    and ``patterns`` maps the opening slash of each regular expression to its closing one.
+
+    The cached indexes are built once, so reading a large file stays linear.
     """
 
     name: str
@@ -192,15 +245,143 @@ class _Source:
     dialect: str
     code: str
     strings: list[tuple[int, int]]
+    patterns: dict[int, int]
+
+    @cached_property
+    def newlines(self) -> list[int]:
+        return [match.start() for match in re.finditer("\n", self.content)]
+
+    @cached_property
+    def string_ends(self) -> list[int]:
+        return [end for _, end in self.strings]
+
+    @cached_property
+    def blocks(self) -> tuple[list[int], list[int], dict[int, int]]:
+        """Where the innermost brace block changes, which it then is, and each one's parent.
+
+        A block is named by the position of its opening brace, or of its `def` or `class` in
+        Python; -1 is the whole file, the only block of Lisp definitions.
+        """
+        changes, inner = [0], [-1]
+        parents: dict[int, int] = {}
+        if self.dialect == "python":
+            # A def or class body is a block, told by its indentation.
+            open_blocks = [(-1, -1)]
+            for match in re.finditer(r"(?m)^([ \t]*)(?=[^\s)\]}])", self.code):
+                indent = len(match[1])
+                while indent <= open_blocks[-1][0]:
+                    open_blocks.pop()
+                changes.append(match.start())
+                inner.append(open_blocks[-1][1])
+                head = re.compile(r"(?:async[ \t]+)?(?:def|class)\b").match(self.code, match.end())
+                if head:
+                    parents[match.start()] = open_blocks[-1][1]
+                    open_blocks.append((indent, match.start()))
+                    changes.append(head.end())
+                    inner.append(match.start())
+        elif self.dialect == "c":
+            stack = [-1]
+            for match in re.finditer(r"[{}]", self.code):
+                if match.group() == "{":
+                    parents[match.start()] = stack[-1]
+                    stack.append(match.start())
+                elif len(stack) > 1:
+                    stack.pop()
+                changes.append(match.start() + 1)
+                inner.append(stack[-1])
+        return changes, inner, parents
+
+    def block_at(self, position: int) -> int:
+        changes, inner, _ = self.blocks
+        return inner[bisect_right(changes, position) - 1]
+
+    @cached_property
+    def declarations(self) -> dict[str, dict[int, list[tuple[int, int, str]]]]:
+        """Per name and block, where it is declared, where the name ends and how it ends."""
+        found: dict[str, dict[int, list[tuple[int, int, str]]]] = {}
+        for match in DECLARATIONS[self.dialect].finditer(self.code):
+            if self.dialect == "lisp":
+                kind = "lisp"
+            elif self.dialect == "python":
+                kind = "indented" if match["value"] is None else "assignment"
+            else:
+                kind = "block" if match["value"] is None else "statement"
+            places = found.setdefault(match["name"], {})
+            entry = (match.start(), match.end("name"), kind)
+            places.setdefault(self.block_at(match.start()), []).append(entry)
+        return found
+
+    def visible(self, name: str, position: int) -> tuple[str, int] | None:
+        """The name and the innermost block around position that declares it."""
+        places = self.declarations.get(name)
+        if not places:
+            return None
+        block = self.block_at(position)
+        while block not in places:
+            if block < 0:
+                return None
+            block = self.blocks[2][block]
+        return name, block
+
+    @cached_property
+    def maps(self) -> list[tuple[int, int, int]]:
+        """Each declared map: where it is declared and where its literal opens and closes."""
+        found = []
+        for places in self.declarations.values():
+            for start, after, kind in (item for items in places.values() for item in items):
+                value = kind in ("statement", "assignment") and MAP_VALUE.match(self.code, after)
+                if value:
+                    found.append((start, value.end(), _until(self.code, value.end() + 1)))
+        return sorted(found)
+
+    @cached_property
+    def replacements(self) -> list[tuple[int, int, frozenset[str]]]:
+        """The replacement argument of each replace call, with what its pattern can match.
+
+        Only calls with a pattern that this file shows are listed.
+        """
+        found: list[tuple[int, int, frozenset[str]]] = []
+        calls = REPLACE_CALL.get(self.dialect)
+        for call in calls.finditer(self.code) if calls else ():
+            position = call.end()
+            # `re.sub(pattern, new, s)`; otherwise `s.replace(pattern, new)`.
+            if self.dialect == "c" or call["object"] == "re":
+                first = _until(self.code, position, ",")
+                pattern = _pattern_at(self, position)
+                position = first + 1
+            else:
+                pattern = _named_pattern(self, self.visible(call["object"], call.start()))
+            if pattern is not None:
+                end = _until(self.code, position, ",")
+                found.append((position, end, _matched(pattern)))
+        return sorted(found)
+
+    @cached_property
+    def named_patterns(self) -> dict[tuple[str, int], str | None]:
+        return {}
+
+    @cached_property
+    def reached(self) -> dict[tuple[str, int], frozenset[str]]:
+        """What each name solved so far stands for."""
+        return {}
+
+
+#: One reading of a definition: the characters it holds itself, and the names it refers to,
+#: each with the characters that can be reached through that use.
+_Node = tuple[frozenset[str], list[tuple[tuple[str, int], frozenset[str]]]]
 
 
 @dataclass(frozen=True)
 class _Definition:
-    """One definition of an escaper and the characters its string literals handle."""
+    """One definition of an escaper and the characters its string literals handle.
+
+    ``alias`` is the name it stands for when it only names something else.
+    """
 
     defined_in: str
     line: int
     escapes: frozenset[str]
+    alias: str | None = None
 
 
 def _lex(name: str, content: str) -> _Source:
@@ -213,6 +394,7 @@ def _lex(name: str, content: str) -> _Source:
     line_comment = {"lisp": ";", "python": "#", "c": "//"}[dialect]
     code = list(content)
     strings: list[tuple[int, int]] = []
+    patterns: dict[int, int] = {}
     #: For each open template interpolation, how many braces are open inside it.
     templates: list[int] = []
     #: For each open round bracket, whether it heads an if, while, for or with.
@@ -246,6 +428,7 @@ def _lex(name: str, content: str) -> _Source:
             if closing is None:
                 index += 1
                 continue
+            patterns[index] = closing
             blank(index + 1, closing)
             index = closing + 1
         elif char == '"' or (char == "'" and dialect != "lisp"):
@@ -288,7 +471,7 @@ def _lex(name: str, content: str) -> _Source:
             elif char == ")":
                 after_condition = brackets.pop() if brackets else False
             index += 1
-    return _Source(name, content, dialect, "".join(code), strings)
+    return _Source(name, content, dialect, "".join(code), strings, patterns)
 
 
 def _regex_may_start(content: str, code: list[str], index: int, after_condition: bool) -> bool:
@@ -343,17 +526,33 @@ def _closing(
     return None
 
 
+def _until(code: str, start: int, stop: str = "") -> int:
+    """The first stop character or unmatched closing bracket from start, within the window."""
+    depth = 0
+    end = min(len(code), start + BODY_WINDOW)
+    for index in range(start, end):
+        char = code[index]
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if not depth:
+                return index
+            depth -= 1
+        elif not depth and char in stop:
+            return index
+    return end
+
+
 def _boundary(code: str, start: int, end: int, kind: str) -> int | None:
     """Where the definition's own brackets or statement close before end, or None."""
-    depth = 0
+    depth = angle = 0
     body = assigned = False
     for index in range(start, end):
         char = code[index]
         if char in "([{":
             if char == "{" and depth == 0:
                 # `): {a} {` and `<T extends {a}>` hold types in braces, not the body.
-                head = code[start:index].rstrip()
-                body = body or re.search(r"(?:[:<|&=,]|\bextends)$", head) is None
+                body = body or not _in_type(code, start, index)
             depth += 1
         elif char in ")]}":
             depth -= 1
@@ -364,16 +563,38 @@ def _boundary(code: str, start: int, end: int, kind: str) -> int | None:
             if kind == "lisp" or (kind == "block" and char == "}" and body):
                 return index + 1
             # `} function cell` starts another statement without a semicolon.
-            following = code[index + 1 : end]
-            if kind == "statement" and char == "}" and re.match(r"\s*[A-Za-z_$]", following):
+            if kind == "statement" and char == "}" and NEXT_STATEMENT.match(code, index + 1, end):
                 return index + 1
         elif depth == 0 and kind == "statement":
             assigned = assigned or char == "="
-            if char == ";" or (char == "," and assigned):
+            # `= <T, U>(a: T) =>` separates type parameters, not statements.
+            if char == "<" and (angle or _last_before(code, start, index) == "="):
+                angle += 1
+            elif char == ">" and angle and code[index - 1] != "=":
+                angle -= 1
+            if char == ";" or (char == "," and assigned and not angle):
                 return index + 1
         elif depth == 0 and kind == "assignment" and char == ";":
             return index + 1
     return None
+
+
+def _last_before(code: str, start: int, index: int) -> str:
+    """The last character before index that is not a space, or "" when there is none."""
+    index -= 1
+    while index >= start and code[index].isspace():
+        index -= 1
+    return code[index] if index >= start else ""
+
+
+def _in_type(code: str, start: int, index: int) -> bool:
+    """Whether a brace at index opens a type rather than a body."""
+    index -= 1
+    while index >= start and code[index].isspace():
+        index -= 1
+    if index < start:
+        return False
+    return code[index] in ":<|&=," or code[max(start, index - 7) : index + 1].endswith("extends")
 
 
 def _extent(source: _Source, start: int, kind: str) -> int:
@@ -385,16 +606,20 @@ def _extent(source: _Source, start: int, kind: str) -> int:
     """
     content = source.content
     limit = min(len(content), start + BODY_WINDOW)
-    line_start = content.rfind("\n", 0, start) + 1
-    indent = len(content[line_start:]) - len(content[line_start:].lstrip(" \t"))
-    end = content.find("\n", start)
-    end = len(content) if end < 0 else end
+    newlines = source.newlines
+    number = bisect_left(newlines, start)
+    position = newlines[number - 1] + 1 if number else 0
+    indent = 0
+    while content[position + indent : position + indent + 1] in (" ", "\t"):
+        indent += 1
+    end = newlines[number] if number < len(newlines) else len(content)
     while end < limit:
-        following = content.find("\n", end + 1)
-        following = len(content) if following < 0 else following
-        line = content[end + 1 : following]
+        number += 1
+        following = newlines[number] if number < len(newlines) else len(content)
+        # Only the part inside the window is read, so one long line is not copied each time.
+        line = content[end + 1 : min(following, end + 1 + BODY_WINDOW)]
         deeper = len(line) - len(line.lstrip(" \t")) > indent
-        rest = source.code[end + 1 : following].strip()
+        rest = source.code[end + 1 : end + 1 + len(line)].strip()
         # `{`, `) -> str:` and `): string {` on a line of their own belong to the head.
         if not deeper and rest[:1] not in (")", "]", "{") and rest.strip(")]};,"):
             break
@@ -404,18 +629,20 @@ def _extent(source: _Source, start: int, kind: str) -> int:
     return end if closed is None else closed
 
 
-def _entities(source: _Source, start: int, end: int) -> frozenset[str]:
-    """The characters whose entity stands in a string literal between start and end."""
-    texts = [
-        source.content[max(first, start) : min(last, end)].lower()
-        for first, last in source.strings
-        if first < end and last > start
-    ]
-    return frozenset(
-        character
-        for character, forms in ENTITY_FORMS.items()
-        if any(form in text for text in texts for form in forms)
-    )
+def _entities(source: _Source, start: int, end: int) -> list[tuple[int, str]]:
+    """Each entity in a string literal between start and end: where it is, and its character."""
+    found: list[tuple[int, str]] = []
+    for index in range(bisect_right(source.string_ends, start), len(source.strings)):
+        first, last = source.strings[index]
+        if first >= end:
+            break
+        text = source.content[max(first, start) : min(last, end)].lower()
+        found.extend(
+            (max(first, start), character)
+            for character, forms in ENTITY_FORMS.items()
+            if any(form in text for form in forms)
+        )
+    return found
 
 
 def _bound_names(code: str, dialect: str) -> set[str]:
@@ -428,39 +655,184 @@ def _bound_names(code: str, dialect: str) -> set[str]:
     bound = set(re.findall(r"(?<![\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)", code))
     bound.update(re.findall(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=>", code))
     groups = re.findall(r"(?:\bfunction\b|\bdef\b)[^()]*\(([^()]*(?:\([^()]*\)[^()]*)*)\)", code)
-    groups += re.findall(r"\(([^()]*)\)\s*=>", code)
+    groups += re.findall(r"\(([^()]*)\)\s*(?::[^=()]*)?=>", code)
     groups += re.findall(r"\blambda\b([^:]*):", code)
+    if dialect == "python":
+        for pattern in PYTHON_LOCALS:
+            for names in re.findall(pattern, code, re.MULTILINE):
+                bound.update(re.findall(r"[A-Za-z_]\w*", names))
     for group in groups:
         bound.update(re.findall(r"(?:^|[,{\[])\s*[*.]*([A-Za-z_$][\w$]*)", group.strip()))
     return bound
 
 
-def _constant_entities(source: _Source, constant: str) -> frozenset[str]:
-    """What the same file's definitions of a constant handle, each of them."""
-    name = re.escape(constant)
-    if source.dialect == "lisp":
-        pattern = rf"\((?:def|defconst|defconstant|defvar|defparameter|const)\s+{name}(?![^\s()])"
-        kind = "lisp"
-    elif source.dialect == "python":
-        pattern = rf"(?m)^{name}[ \t]*(?::[^=\n]+)?=(?!=)"
-        kind = "assignment"
-    else:
-        pattern = rf"(?<![\w$.])const\s+{name}(?![\w$])"
-        kind = "statement"
-    found = [
-        _entities(source, match.start(), _extent(source, match.start(), kind))
-        for match in re.finditer(pattern, source.code)
+def _matched(pattern: str) -> frozenset[str]:
+    """The characters that a regular expression can match, all of them if it cannot be told."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compiled = re.compile(pattern)
+    except (re.error, OverflowError, RecursionError):
+        return frozenset(ENTITY_FORMS)
+    return frozenset(character for character in ENTITY_FORMS if compiled.search(character))
+
+
+def _literal_pattern(source: _Source, position: int) -> str | None:
+    """The regular expression written at position: a JavaScript literal or a Python string."""
+    closing = source.patterns.get(position)
+    if closing is not None:
+        return source.content[position + 1 : closing]
+    literal = source.dialect == "python" and STRING_LITERAL.match(source.content, position)
+    if not literal:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return str(ast.literal_eval(literal.group()))
+    except (SyntaxError, ValueError):
+        return None
+
+
+def _named_pattern(source: _Source, key: tuple[str, int] | None) -> str | None:
+    """The regular expression that a declared name holds, looked up once."""
+    if key is None:
+        return None
+    if key not in source.named_patterns:
+        written = (
+            _literal_pattern(source, value.end())
+            for _, after, _ in source.declarations[key[0]][key[1]]
+            if (value := PATTERN_VALUE.match(source.code, after))
+        )
+        source.named_patterns[key] = next((item for item in written if item is not None), None)
+    return source.named_patterns[key]
+
+
+def _pattern_at(source: _Source, position: int) -> str | None:
+    """The regular expression written or named at position, if this file shows it."""
+    written = _literal_pattern(source, position)
+    named = written is None and NAMED_ARGUMENT.match(source.code, position)
+    if not named:
+        return written
+    return _named_pattern(source, source.visible(named[1], position))
+
+
+def _node(source: _Source, start: int, end: int) -> _Node:
+    """Read the definition between start and end.
+
+    A local map counts only where its name is used. What stands in a replacement argument
+    counts only for the characters that the call's pattern can match.
+    """
+    identifier = (
+        r"[^\s()\[\]{}\"';`,]+" if source.dialect == "lisp" else r"(?<![\w$])[A-Za-z_$][\w$]*"
+    )
+    body = source.code[start:end]
+    bound = _bound_names(body, source.dialect)
+    every = frozenset(ENTITY_FORMS)
+    first = bisect_left(source.replacements, (start,))
+    calls = source.replacements[first : bisect_left(source.replacements, (end,))]
+    maps = source.maps[bisect_right(source.maps, (start, end)) : bisect_left(source.maps, (end,))]
+
+    def reachable(position: int) -> frozenset[str] | None:
+        """What can be reached through position, or None inside a local map."""
+        if any(opening <= position <= closing for at, opening, closing in maps if at > start):
+            return None
+        found = every
+        for first, last, characters in calls:
+            if first <= position < last:
+                found &= characters
+        return found
+
+    own = frozenset(
+        character
+        for position, character in _entities(source, start, end)
+        if character in (reachable(position) or ())
+    )
+    used: dict[tuple[str, int], frozenset[str]] = {}
+    for match in re.compile(identifier).finditer(body):
+        name = match.group()
+        if name not in source.declarations:
+            continue
+        # A property is not a name of this file; a spread of one is.
+        dot = match.start() - 1
+        if dot >= 0 and body[dot] == "\n":
+            dot -= 1
+        if dot >= 0 and body[dot] == "." and body[max(0, dot - 2) : dot] != "..":
+            continue
+        position = start + match.start()
+        key = source.visible(name, position)
+        through = reachable(position)
+        if key is None or through is None:
+            continue
+        places = source.declarations[name][key[1]]
+        before = bisect_left(places, (position + 1,)) - 1
+        if before >= 0 and places[before][1] == position + len(name):
+            # Declaring a name is not using it.
+            continue
+        # A declaration inside this definition is its own local, whatever else binds the name.
+        later = bisect_left(places, (start + 1,))
+        local = later < len(places) and places[later][0] < end
+        if local or name not in bound:
+            used[key] = used.get(key, frozenset()) | through
+    return own, sorted(used.items())
+
+
+def _declared(source: _Source, key: tuple[str, int]) -> list[_Node]:
+    """Read every declaration of a name that stands in one block."""
+    return [
+        _node(source, start, _extent(source, start, kind))
+        for start, _, kind in source.declarations[key[0]][key[1]]
     ]
-    return frozenset.intersection(*found) if found else frozenset()
+
+
+def _value(source: _Source, node: _Node) -> frozenset[str]:
+    own, used = node
+    for key, through in used:
+        own |= source.reached.get(key, frozenset()) & through
+    return own
+
+
+def _solve(source: _Source, names: list[tuple[str, int]]) -> None:
+    """Work out what these names, and all they refer to in turn, stand for.
+
+    Every declaration in one block has to handle a character. The values only grow until none
+    changes, so names that refer to each other in a circle add nothing of their own.
+    """
+    nodes: dict[tuple[str, int], list[_Node]] = {}
+    users: dict[tuple[str, int], set[tuple[str, int]]] = {}
+    unread = list(names)
+    while unread:
+        key = unread.pop()
+        if key in nodes or key in source.reached:
+            continue
+        nodes[key] = _declared(source, key)
+        for _, used in nodes[key]:
+            for other, _ in used:
+                users.setdefault(other, set()).add(key)
+                unread.append(other)
+    source.reached.update(dict.fromkeys(nodes, frozenset()))
+    pending = dict.fromkeys(nodes)
+    while pending:
+        key = pending.popitem()[0]
+        value = frozenset.intersection(*(_value(source, node) for node in nodes[key]))
+        if value != source.reached[key]:
+            source.reached[key] = value
+            pending.update(dict.fromkeys(user for user in users.get(key, ()) if user in nodes))
+
+
+def _alias(source: _Source, position: int, after: int) -> str | None:
+    """The last part of the name that a definition only names, unless this file declares it."""
+    value = source.dialect == "c" and ALIAS.match(source.code, after)
+    if not value:
+        return None
+    plain = "." not in source.code[after : value.start("last")]
+    return None if plain and source.visible(value["last"], position) else value["last"]
 
 
 def _definitions(source: _Source, function: str) -> list[_Definition]:
     """Every definition of an escaper in one file, looked up by the last part of its name."""
     name = re.split(r"[/.]", function)[-1] or function
-    identifier = (
-        r"[^\s()\[\]{}\"';`,]+" if source.dialect == "lisp" else r"(?<![\w$])[A-Za-z_$][\w$]*"
-    )
-    found: dict[int, _Definition] = {}
+    found: dict[int, _Node] = {}
+    aliases: dict[int, str | None] = {}
     for form in DEFINITION_FORMS:
         keyword = form.removesuffix("{name}").strip()
         before = "" if keyword.startswith("(") else r"(?<![\w$.\-])"
@@ -477,20 +849,46 @@ def _definitions(source: _Source, function: str) -> list[_Definition]:
                 kind = "indented"
             else:
                 kind = "block" if keyword == "function" else "statement"
-            end = _extent(source, start, kind)
-            body = source.code[start:end]
-            handled = _entities(source, start, end)
-            named = {
-                used.group(0)
-                for used in re.finditer(identifier, body)
-                # A property is not a constant; a spread of one is.
-                if not re.search(r"(?<!\.\.)\.$", body[: used.start()])
-            }
-            for constant in named - _bound_names(body, source.dialect) - {name}:
-                handled |= _constant_entities(source, constant)
-            line = source.content.count("\n", 0, start) + 1
-            found[start] = _Definition(source.name, line, handled)
-    return [found[start] for start in sorted(found)]
+            found[start] = _node(source, start, _extent(source, start, kind))
+            if kind == "statement":
+                aliases[start] = _alias(source, start, match.end())
+    _solve(source, [key for _, used in found.values() for key, _ in used])
+    return [
+        _Definition(
+            source.name,
+            bisect_left(source.newlines, start) + 1,
+            _value(source, found[start]),
+            aliases.get(start),
+        )
+        for start in sorted(found)
+    ]
+
+
+def _follow_aliases(
+    lexed: list[_Source], definitions: dict[str, list[_Definition]]
+) -> dict[str, list[_Definition]]:
+    """Give each alias what the definitions it stands for handle, each of them.
+
+    One that leads to no definition keeps what its own text shows.
+    """
+    named: dict[str, list[_Definition]] = {}
+
+    def follow(item: _Definition) -> _Definition:
+        if item.alias is None:
+            return item
+        unread, seen, ends = [item.alias], set(), []
+        while unread:
+            name = unread.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            if name not in named:
+                named[name] = [end for source in lexed for end in _definitions(source, name)]
+            unread += [end.alias for end in named[name] if end.alias]
+            ends += [end.escapes for end in named[name] if not end.alias]
+        return replace(item, escapes=frozenset.intersection(*ends)) if ends else item
+
+    return {name: [follow(item) for item in found] for name, found in definitions.items()}
 
 
 def _coverage(definitions: list[_Definition]) -> dict[str, Any]:
