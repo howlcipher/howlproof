@@ -22,6 +22,15 @@ from howlproof.model import ADVERSARY_CODE, Finding, FindingState
 LEDGER_SCHEMA = "howlproof.ledger/v1"
 LEDGER_NAME = "ledger.json"
 LOCK_TIMEOUT = 10.0
+#: Finding fields that later code compares, sorts or joins as text.
+_TEXT_FIELDS = (
+    "state",
+    "severity",
+    "adversary",
+    "first_seen_run",
+    "last_seen_run",
+    "first_seen_commit",
+)
 
 
 class LedgerError(ValueError):
@@ -254,6 +263,16 @@ def _check_artifact(name: str, record: Any) -> None:
         raise LedgerError(f"{where}: findings must be an object")
     if not all(isinstance(finding, dict) for finding in findings.values()):
         raise LedgerError(f"{where}: every finding must be an object")
+    for key, finding in findings.items():
+        here = f"{where}: finding {key!r}"
+        if not isinstance(finding.get("id"), str):
+            raise LedgerError(f"{here} needs a string id")
+        for field in _TEXT_FIELDS:
+            if field in finding and not isinstance(finding[field], str):
+                raise LedgerError(f"{here}: {field} must be a string")
+        history = finding.get("history", [])
+        if not isinstance(history, list) or not all(isinstance(event, dict) for event in history):
+            raise LedgerError(f"{here}: history must be a list of objects")
     _check_text(where, [name, record])
 
 

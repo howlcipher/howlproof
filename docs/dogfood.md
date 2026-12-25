@@ -118,8 +118,11 @@ moves a finding to `VERIFIED_FIXED`.
 
 ### Replaying the two fixes
 
-The weekly job `replay-recorded` repeats both `VERIFIED_FIXED` findings. A control
-comes first: they must be `REGRESSED` at the defective commit `56246a9` and
+The weekly job `replay-recorded` repeats both `VERIFIED_FIXED` findings. The
+script names them (`HP-SEC-0006`, `HP-SEC-0007`): if the ledger's
+`VERIFIED_FIXED` ids differ from those two, the job fails before it replays
+anything and says which id is missing or new. A control comes first: they must be
+`REGRESSED` at the defective commit `56246a9` and
 `STILL_FIXED` at the fixed commit `82358ff`, or current code is not replayed.
 Current `main` needs its own contract,
 [`howlproof.current.yaml`](../dogfood/howlboard/howlproof.current.yaml), because

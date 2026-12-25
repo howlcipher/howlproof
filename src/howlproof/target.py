@@ -140,6 +140,8 @@ class Target:
     is_git: bool = False
     oversized: list[str] = field(default_factory=list)
     include_ignored: list[str] = field(default_factory=list)
+    #: The root below the top of its Git work tree ("" or "svc/"); None without Git.
+    git_prefix: str | None = None
     digest_after: str = ""
     #: What was read through this handle: per file, whether every read returned all of it
     #: ("whole") and whether it holds a NUL byte ("nul"), as binary or UTF-16 content does.
@@ -174,8 +176,10 @@ class Target:
         commit = (_git(root, "rev-parse", "HEAD") or "").strip() if is_git else ""
         branch = (_git(root, "rev-parse", "--abbrev-ref", "HEAD") or "").strip() if is_git else ""
         dirty = bool((_git(root, "status", "--porcelain") or "").strip()) if is_git else False
+        shown = _git(root, "rev-parse", "--show-prefix") if is_git else None
 
         return cls(
+            git_prefix=None if shown is None else shown.removesuffix("\n"),
             root=root,
             workspace=workspace,
             names=names,
@@ -379,7 +383,9 @@ class Target:
         return changed[:50]
 
     def describe(self) -> dict[str, Any]:
+        prefix = {} if self.git_prefix is None else {"git_prefix": self.git_prefix}
         return {
+            **prefix,
             "root": str(self.root),
             "is_git": self.is_git,
             "commit": self.commit,

@@ -40,6 +40,35 @@ def test_damaged_artifact_is_refused_by_name(tmp_path, record):
     message.encode("utf-8")
 
 
+@pytest.mark.parametrize(
+    ("finding", "field"),
+    [
+        ({}, "id"),
+        ({"id": 1}, "id"),
+        ({"id": None}, "id"),
+        ({"id": "a", "state": 1}, "state"),
+        ({"id": "a", "severity": None}, "severity"),
+        ({"id": "a", "adversary": []}, "adversary"),
+        ({"id": "a", "first_seen_run": 1}, "first_seen_run"),
+        ({"id": "a", "last_seen_run": {}}, "last_seen_run"),
+        ({"id": "a", "first_seen_commit": False}, "first_seen_commit"),
+        ({"id": "a", "history": {}}, "history"),
+        ({"id": "a", "history": ["text"]}, "history"),
+        ({"id": "a", "history": None}, "history"),
+    ],
+)
+def test_finding_field_of_the_wrong_kind_is_refused(tmp_path, finding, field):
+    _write_ledger(tmp_path, {"fixture": {"findings": {"ok": {"id": "b"}, "f": finding}}})
+
+    with pytest.raises(LedgerError, match=f"'fixture'.*{field}"):
+        Ledger.open(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["howlboard", "self"])
+def test_committed_dogfood_ledger_still_loads(name):
+    assert Ledger.open(ROOT / "dogfood" / name).entries()
+
+
 def test_unencodable_artifact_name_is_refused_with_a_printable_message(tmp_path):
     _write_ledger(tmp_path, {"bad-\udcff": {"findings": {}}})
 

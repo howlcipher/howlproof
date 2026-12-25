@@ -242,6 +242,32 @@ def test_ledger_without_fixed_findings_fails(tmp_path: Path, board: Path, stub: 
     assert stub.requests == []
 
 
+@pytest.mark.parametrize(
+    ("states", "message"),
+    [
+        ({IDS[0]: "VERIFIED_FIXED", IDS[1]: "REGRESSED"}, f"missing {IDS[1]}"),
+        (
+            {**dict.fromkeys(IDS, "VERIFIED_FIXED"), "HP-SEC-0008": "VERIFIED_FIXED"},
+            "new HP-SEC-0008",
+        ),
+    ],
+)
+def test_ledger_ids_that_differ_fail_before_any_replay(
+    tmp_path: Path,
+    board: Path,
+    stub: _Stub,
+    capsys: pytest.CaptureFixture[str],
+    states: dict[str, str],
+    message: str,
+) -> None:
+    (board / "ledger.json").unlink()
+    board.rmdir()
+    _ledger(board, states)
+    assert _run(tmp_path) == 1
+    assert stub.requests == []
+    assert message in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(("code", "expected"), [(2, 2), (4, 4), (0, 1)])
 def test_current_replay_without_a_report(
     tmp_path: Path, board: Path, stub: _Stub, code: int, expected: int

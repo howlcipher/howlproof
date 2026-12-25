@@ -150,6 +150,7 @@ def replay_fixed(
         ledger_root, repo_root, output_root
     )
     executable = _resolve_prepare(prepare) if prepare is not None else None
+    prefix = _repository_prefix(resolved_repo)
     explicit_config = read_config(config_path) if config_path is not None else None
     git_seconds_used = _resolve_revisions(resolved_repo, revisions)
     resolved_revisions = list(git_seconds_used)
@@ -221,6 +222,8 @@ def replay_fixed(
 
         #: Why each recorded commit cannot be used, or "" when the repository holds it.
         commit_reasons: dict[str, str] = {}
+        #: The paths of each recorded commit that an older bundle's finding is checked against.
+        commit_paths: dict[str, set[str]] = {}
 
         for sha in resolved_revisions:
             with tempfile.TemporaryDirectory(prefix="howlproof-replay-rev-") as scratch:
@@ -228,10 +231,12 @@ def replay_fixed(
                 record = _Materialised()
                 try:
                     _materialise_revision(
-                        resolved_repo, sha, revision_dir, record, git_seconds_used[sha]
+                        resolved_repo, sha, revision_dir, record, git_seconds_used[sha], prefix
                     )
                 except (OSError, ValueError) as error:
                     record.error = f"revision {sha} could not be materialized: {error}"
+                    if prefix:
+                        record.error += f" (it may not hold the directory {prefix!r})"
                 row = record.to_row(sha)
                 materialized.append(row)
 
@@ -250,6 +255,13 @@ def replay_fixed(
                         recorded = _recorded_outputs(loaded_bundle)
                         unbound = (
                             _unbound_reason(resolved_repo, loaded_bundle, commit_reasons)
+                            or _prefix_reason(
+                                resolved_repo,
+                                loaded_bundle,
+                                historical_finding or {},
+                                prefix,
+                                commit_paths,
+                            )
                             if loaded_bundle is not None and not record.error
                             else ""
                         )
@@ -286,6 +298,7 @@ def replay_fixed(
                             registry=active_registry,
                             ledger_root=resolved_ledger,
                             repo_root=resolved_repo,
+                            prefix=prefix,
                         )
                         item.setdefault("other_open_findings", [])
                         results.append(item)
@@ -507,6 +520,53 @@ def _missing_commit_reason(repo_root: Path, commit: str) -> str:
     return ""
 
 
+def _prefix_reason(
+    repo_root: Path,
+    loaded_bundle: dict[str, Any],
+    finding: dict[str, Any],
+    prefix: str,
+    cache: dict[str, set[str]],
+) -> str:
+    """Why the finding cannot be tied to the directory --repo names, or an empty string.
+
+    Called only for a bundle whose recorded commit the repository holds.
+    """
+    target = loaded_bundle["target"]
+    if "git_prefix" in target:
+        recorded = target["git_prefix"]
+        if recorded == prefix:
+            return ""
+        return (
+            f"the historical bundle evaluated {recorded!r} of its repository, and --repo is "
+            f"{prefix!r} of this one ('' is the top of the work tree)"
+        )
+    # An older bundle records no directory, so its recorded commit has to settle it.
+    path = _finding_file(finding)
+    if not path:
+        return ""
+    commit = str(target["commit"])
+    try:
+        if commit not in cache:
+            listing = _read_listing(repo_root, commit, time.monotonic() + GIT_DEADLINE_SECONDS)
+            cache[commit] = {
+                os.fsdecode(row.partition(b"\t")[2]) for row in listing.split(b"\0") if row
+            }
+    except (OSError, ValueError) as error:
+        return f"Git could not list the commit recorded by the historical bundle: {error}"
+    older = "the historical bundle records no directory, and its recorded commit"
+    if prefix + path not in cache[commit]:
+        return f"{older} does not hold {path!r} below {prefix!r}"
+    others = sorted(
+        name for name in cache[commit] if name != prefix + path and name.endswith(f"/{path}")
+    )
+    if others:
+        return (
+            f"{older} holds another file of that name, {others[0]!r}, so the finding "
+            f"may not belong to {prefix + path!r}"
+        )
+    return ""
+
+
 def _validate_roots(
     ledger_root: Path, repo_root: Path, output_root: Path
 ) -> tuple[Path, Path, Path]:
@@ -553,14 +613,29 @@ def _validate_roots(
     for root in _repository_roots(resolved_repo):
         if _paths_overlap(resolved_output, root):
             raise ValueError(
-                "output_root must be strictly separate from the work tree and Git directory "
+                "output_root must be strictly separate from every work tree and Git directory "
                 f"of the repository that holds repo_root: {root}"
             )
     return resolved_ledger, resolved_repo, resolved_output
 
 
+def _repository_prefix(repo_root: Path) -> str:
+    """repo_root below the top of its work tree, such as "svc/", or "" at the top."""
+    deadline = time.monotonic() + GIT_DEADLINE_SECONDS
+    try:
+        with _git_child(repo_root, ("rev-parse", "--show-prefix"), deadline) as process:
+            assert process.stdout is not None
+            output = process.stdout.read(_COPY_CHUNK)
+            _finish_git(process, "rev-parse", deadline)
+    except (OSError, ValueError) as error:
+        raise ValueError(
+            f"Git could not report where repo_root {repo_root} lies in its repository: {error}"
+        ) from error
+    return os.fsdecode(output.removesuffix(b"\n"))
+
+
 def _repository_roots(repo_root: Path) -> list[Path]:
-    """The work tree and Git directories of the repository holding repo_root.
+    """Every work tree and Git directory of the repository holding repo_root.
 
     Raises ValueError when Git cannot report all of them, so no output is written without
     knowing where the repository lies.
@@ -581,6 +656,21 @@ def _repository_roots(repo_root: Path) -> list[Path]:
         names = [ask("--absolute-git-dir"), ask("--git-common-dir")]
         if in_work_tree:
             names.append(ask("--show-toplevel"))
+        args = ("worktree", "list", "--porcelain", "-z")
+        with _git_child(repo_root, args, deadline) as process:
+            assert process.stdout is not None
+            listed = process.stdout.read(MAX_LISTING_BYTES + 1)
+            if len(listed) > MAX_LISTING_BYTES:
+                raise ValueError(f"the work tree listing exceeds {MAX_LISTING_BYTES} bytes")
+            _finish_git(process, "worktree list", deadline)
+        # Every attribute ends with a NUL and every work tree with one more.
+        if not listed.endswith(b"\0\0"):
+            raise ValueError("the work tree listing is incomplete")
+        names += [
+            os.fsdecode(row.removeprefix(b"worktree "))
+            for row in listed.split(b"\0")
+            if row.startswith(b"worktree ")
+        ]
     except (OSError, ValueError) as error:
         raise ValueError(
             f"Git could not report the repository that holds repo_root {repo_root}: {error}"
@@ -712,9 +802,11 @@ def _finish_git(process: subprocess.Popen[bytes], command: str, deadline: float)
         raise ValueError(f"git {command} exited with status {code}")
 
 
-def _read_listing(repo_root: Path, sha: str, deadline: float) -> bytes:
+def _read_listing(repo_root: Path, sha: str, deadline: float, prefix: str = "") -> bytes:
+    """The tree of sha, or of its directory prefix, with paths relative to what is listed."""
     listing = bytearray()
-    args = ("ls-tree", "-r", "-z", "--full-tree", sha)
+    tree = f"{sha}:{prefix.removesuffix('/')}" if prefix else sha
+    args = ("ls-tree", "-r", "-z", "--full-tree", tree)
     with _git_child(repo_root, args, deadline) as process:
         assert process.stdout is not None
         while chunk := process.stdout.read(_COPY_CHUNK):
@@ -817,13 +909,15 @@ def _materialise_revision(
     dest_dir: Path,
     record: _Materialised,
     seconds_used: float = 0.0,
+    prefix: str = "",
 ) -> None:
     """Write a revision's raw blobs under dest_dir: no checkout, archive or filter.
 
     ``seconds_used`` is what earlier Git work already took from this revision's deadline.
+    With ``prefix``, only that directory is written, as the root of dest_dir.
     """
     deadline = time.monotonic() + GIT_DEADLINE_SECONDS - seconds_used
-    files = _parse_listing(_read_listing(repo_root, sha, deadline), record)
+    files = _parse_listing(_read_listing(repo_root, sha, deadline, prefix), record)
     dest_dir.mkdir(parents=True)
     _write_blobs(repo_root, files, dest_dir, record, deadline)
 
@@ -933,13 +1027,14 @@ def _unread_reason(
     repo_root: Path,
     revision_dir: Path,
     files_read: dict[str, dict[str, bool]],
+    prefix: str,
 ) -> str:
     """Why a passing re-evaluation says nothing about the finding's file, or an empty string."""
     path = _finding_file(finding)
     if not path:
         return ""
     if not (revision_dir / path).is_file():
-        unproven = _unproven_removal(path, entry, loaded_bundle, ledger_root, repo_root)
+        unproven = _unproven_removal(path, entry, loaded_bundle, ledger_root, repo_root, prefix)
         if not unproven:
             return ""
         return (
@@ -966,6 +1061,7 @@ def _unproven_removal(
     loaded_bundle: dict[str, Any],
     ledger_root: Path,
     repo_root: Path,
+    prefix: str,
 ) -> str:
     """Why the verified fix is not shown to have removed the file, or an empty string."""
     history = entry.get("history")
@@ -989,6 +1085,8 @@ def _unproven_removal(
         return "the fix was not verified in a Git work tree"
     if target.get("dirty") is not False:
         return "the fix was verified with uncommitted changes"
+    if target.get("git_prefix", prefix) != prefix:
+        return "the fix was verified on another directory of the repository"
     commit = target.get("commit")
     if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
         return "the verification bundle records no commit"
@@ -996,13 +1094,19 @@ def _unproven_removal(
     if missing:
         return f"the commit that verified the fix cannot be read: {missing}"
     try:
-        if _commit_holds(repo_root, commit, path):
+        if prefix:
+            deadline = time.monotonic() + GIT_DEADLINE_SECONDS
+            row = _tree_entry(repo_root, commit, prefix.removesuffix("/"), deadline)
+            # A file or submodule under that name is not the directory.
+            if not row.startswith(b"040000 "):
+                return f"the commit that verified the fix does not hold the directory {prefix!r}"
+        if _commit_holds(repo_root, commit, prefix + path):
             return "the commit that verified the fix still holds it"
         # A path that was never there, such as one relative to an evaluated subdirectory,
         # is absent from every commit and shows nothing about what the fix did.
         found = loaded_bundle["target"]["commit"]
         deadline = time.monotonic() + GIT_DEADLINE_SECONDS
-        if not _tree_entry(repo_root, found, path, deadline).startswith(b"100"):
+        if not _tree_entry(repo_root, found, prefix + path, deadline).startswith(b"100"):
             return "the commit that recorded the finding does not hold it as a file either"
     except (OSError, ValueError) as error:
         return f"Git could not confirm that the fix removed it: {error}"
@@ -1210,6 +1314,7 @@ def _replay_one(
     registry: Registry,
     ledger_root: Path,
     repo_root: Path,
+    prefix: str,
 ) -> dict[str, Any]:
     artifact = str(entry["artifact"])
     finding_id = str(entry["id"])
@@ -1439,8 +1544,13 @@ def _replay_one(
     unrecorded = [f for f in raised if f.get("fingerprint") not in recorded]
     explained = {f.get("check_id") for f in raised if f.get("fingerprint") in recorded}
     failed = [str(c["check_id"]) for c in relevant if c.get("status") == "FAILED"]
+    # A FAILED check may also have left something unread, which its findings do not show.
+    unread_escapers = [
+        str(use) for c in relevant for use in (c.get("detail") or {}).get("undefined_escapers", [])
+    ]
     accounted = (
         bool(original)
+        and not unread_escapers
         and all(c.get("status") in {"VERIFIED", "FAILED"} for c in relevant)
         and not unrecorded
         and all(failed_id in explained for failed_id in failed)
@@ -1456,6 +1566,7 @@ def _replay_one(
             repo_root=repo_root,
             revision_dir=revision_dir,
             files_read=eval_result.get("files_read") or {},
+            prefix=prefix,
         )
         if accounted
         else ""
@@ -1525,6 +1636,7 @@ def _replay_one(
         f"at {f.get('location') or 'no recorded location'}"
         for f in unrecorded
     ]
+    non_verified += [f"no declared source defines the escaper {use}" for use in unread_escapers]
     detail = ", ".join(non_verified)
     limitation = (
         "absence of a finding when the original check did not reach VERIFIED is not "
@@ -1534,6 +1646,11 @@ def _replay_one(
         limitation = (
             "a finding the historical bundle does not record may be the same defect in a "
             "new form, so regression status is undetermined for this revision"
+        )
+    elif unread_escapers:
+        limitation = (
+            "nobody read what an undefined escaper does, so a finding's absence does not show "
+            "that the defect remains fixed"
         )
     return {
         "revision": sha,

@@ -29,6 +29,8 @@ PREPARE_SCRIPT = ROOT / "scripts" / "prepare_howlboard.sh"
 DEFECTIVE_REVISION = "56246a9b47b0fe0b829756069fa70764a42c7213"
 FIXED_REVISION = "82358ffd18b4e74532c86a24e04988428a10dc26"
 CONTROL_STATUS = {DEFECTIVE_REVISION: "REGRESSED", FIXED_REVISION: "STILL_FIXED"}
+#: The fixes this job replays. A ledger that lists others fails the job instead of changing it.
+RECORDED_IDS = ("HP-SEC-0006", "HP-SEC-0007")
 
 EXIT_PASS = 0
 EXIT_FAILED = 1
@@ -174,13 +176,19 @@ def _current_result(
 
 
 def _compare(args: argparse.Namespace, table: list[str], notes: list[str]) -> int:
-    expected = [
-        str(entry["id"])
+    recorded = Counter(
+        entry["id"]
         for entry in Ledger.open(DOGFOOD).entries()
         if entry.get("state") == FindingState.VERIFIED_FIXED.value
-    ]
-    if not expected:
-        notes.append("the ledger holds no VERIFIED_FIXED finding, so there is nothing to replay")
+    )
+    expected = list(RECORDED_IDS)
+    differences = [f"missing {finding}" for finding in sorted(Counter(expected) - recorded)]
+    differences += [f"new {finding}" for finding in sorted(recorded - Counter(expected))]
+    if differences:
+        notes.append(
+            "the ledger's VERIFIED_FIXED findings are not the ones this script replays, so "
+            f"nothing was replayed: {', '.join(differences)}"
+        )
         return EXIT_FAILED
     howlboard = args.howlboard.absolute()
     output_root = args.output_root.absolute()
