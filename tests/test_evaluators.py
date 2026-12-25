@@ -622,3 +622,191 @@ def test_target_cannot_change_while_its_workspace_is_being_copied(tmp_path, monk
     monkeypatch.setattr(Target, "_materialise", changing_copy)
     with pytest.raises(TargetError, match="changed"):
         Target.prepare(root, tmp_path / "workspace")
+
+
+def _tool_outcome(
+    tmp_path,
+    monkeypatch,
+    evaluator,
+    files,
+    *,
+    stdout="",
+    stderr="",
+    exit_code=0,
+    timed_out=False,
+    config=None,
+):
+    """Run one evaluator against a stand-in for the tool it starts."""
+    from howlproof.config import ProofConfig
+    from howlproof.evaluators import pyenv
+    from howlproof.evidence import Bundle
+    from howlproof.target import CommandResult
+
+    root = tmp_path / "artifact"
+    root.mkdir()
+    for name, text in files.items():
+        (root / name).write_text(text, encoding="utf-8")
+    context = Context(
+        Target.prepare(root, tmp_path / "workspace"),
+        ProofConfig.model_validate({"schema_version": 1, "artifact": "a", **(config or {})}),
+        Bundle.create(tmp_path / "proof", root),
+        allow_network=True,
+        environment={"tools": {"gofmt": {"available": True}}},
+    )
+
+    def fake(argv, **_):
+        if "-c" in argv:
+            return CommandResult(list(argv), 0, "", "", 1)
+        return CommandResult(list(argv), exit_code, stdout, stderr, 1, timed_out)
+
+    monkeypatch.setattr(context.target, "run", fake)
+    monkeypatch.setattr(pyenv, "provision", lambda _: pyenv.PythonEnv("python", ""))
+    return evaluator.evaluate(context)
+
+
+def _evaluator(name):
+    return build_registry().get(name)
+
+
+_ISSUE = {"test_id": "B307", "issue_text": "eval", "filename": "a.py", "line_number": 1}
+_UNPARSED = [{"filename": f"./bad{n}.py", "reason": "syntax error"} for n in range(4)]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        ({"stdout": "Working... not JSON"}, "not JSON"),
+        ({"stdout": ""}, "not JSON"),
+        ({"stdout": '{"errors": []}'}, "no results list"),
+        ({"stdout": '{"results": []}', "exit_code": 2}, "status 2"),
+        ({"stdout": '{"results": []}', "timed_out": True}, "did not finish"),
+        ({"stdout": json.dumps({"results": [], "errors": _UNPARSED})}, "./bad2.py"),
+    ],
+)
+def test_bandit_without_a_usable_report_is_unavailable(tmp_path, monkeypatch, kwargs, reason):
+    outcome = _tool_outcome(
+        tmp_path, monkeypatch, _evaluator("sast.bandit"), {"a.py": "x = 1\n"}, **kwargs
+    )
+    [check] = outcome.checks
+    assert check.status is CheckStatus.UNAVAILABLE
+    assert reason in check.reason
+    assert "./bad3.py" not in check.reason
+
+
+@pytest.mark.parametrize("errors", [[], _UNPARSED])
+def test_bandit_findings_name_the_files_it_did_not_parse(tmp_path, monkeypatch, errors):
+    outcome = _tool_outcome(
+        tmp_path,
+        monkeypatch,
+        _evaluator("sast.bandit"),
+        {"a.py": "x = 1\n"},
+        stdout=json.dumps({"results": [_ISSUE], "errors": errors}),
+        exit_code=1,
+    )
+    [check] = outcome.checks
+    assert check.status is CheckStatus.FAILED
+    assert len(check.detail.get("unread", [])) == len(errors)
+    assert ("could not parse" in check.limitation) is bool(errors)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_real_bandit_report_is_read_for_many_files(tmp_path, monkeypatch, broken):
+    """Above fifty files bandit draws a progress bar unless it is told to be quiet."""
+    pytest.importorskip("bandit")
+    from howlproof.config import ProofConfig
+    from howlproof.evaluators import pyenv
+    from howlproof.evidence import Bundle
+
+    root = tmp_path / "artifact"
+    root.mkdir()
+    for number in range(60):
+        (root / f"m{number}.py").write_text("x = 1\n", encoding="utf-8")
+    if broken:
+        (root / "bad.py").write_text("def (:\n", encoding="utf-8")
+    context = Context(
+        Target.prepare(root, tmp_path / "workspace"),
+        ProofConfig.model_validate({"schema_version": 1, "artifact": "a"}),
+        Bundle.create(tmp_path / "proof", root),
+    )
+    monkeypatch.setattr(pyenv, "provision", lambda _: pyenv.PythonEnv(sys.executable, ""))
+    [check] = _evaluator("sast.bandit").evaluate(context).checks
+    expected = CheckStatus.UNAVAILABLE if broken else CheckStatus.VERIFIED
+    assert check.status is expected, check.reason
+
+
+_REQUIREMENTS = {"requirements.txt": "x\n"}
+_SKIPPED = {"name": "private", "skip_reason": "not found on PyPI"}
+_EDITABLE = {"name": "me", "skip_reason": "distribution marked as editable"}
+_VULNERABLE_DEP = {"name": "old", "vulns": [{"id": "X"}]}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status", "unread"),
+    [
+        ({"stdout": "not JSON"}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": "", "exit_code": 1}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": "{}"}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": '{"dependencies": []}', "exit_code": 1}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": json.dumps({"dependencies": [_SKIPPED]})}, CheckStatus.UNAVAILABLE, 0),
+        ({"stdout": json.dumps({"dependencies": [_EDITABLE]})}, CheckStatus.VERIFIED, 0),
+        (
+            {"stdout": json.dumps({"dependencies": [_SKIPPED, _VULNERABLE_DEP]}), "exit_code": 1},
+            CheckStatus.FAILED,
+            1,
+        ),
+    ],
+)
+def test_pip_audit_report_that_cannot_be_read_is_not_clean(
+    tmp_path, monkeypatch, kwargs, status, unread
+):
+    outcome = _tool_outcome(
+        tmp_path, monkeypatch, _evaluator("deps.audit"), _REQUIREMENTS, **kwargs
+    )
+    [check] = outcome.checks
+    assert check.status is status, check.reason
+    assert len(check.detail.get("unread", [])) == unread
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status", "unread"),
+    [
+        ({"exit_code": 2, "stderr": "bad.go:1:1: expected 'package'"}, "UNAVAILABLE", 0),
+        ({"timed_out": True, "exit_code": 124}, "UNAVAILABLE", 0),
+        ({"exit_code": 2, "stdout": "a.go\n", "stderr": "bad.go:1:1: expected"}, "FAILED", 1),
+        ({"stdout": "a.go\n"}, "FAILED", 0),
+        ({}, "VERIFIED", 0),
+    ],
+)
+def test_gofmt_that_could_not_read_the_source_is_not_clean(
+    tmp_path, monkeypatch, kwargs, status, unread
+):
+    outcome = _tool_outcome(
+        tmp_path, monkeypatch, _evaluator("go.fmt"), {"go.mod": "module a\n"}, **kwargs
+    )
+    [check] = outcome.checks
+    assert check.status.value == status, check.reason
+    assert len(check.detail.get("unread", [])) == unread
+    if status == "UNAVAILABLE" and not kwargs.get("timed_out"):
+        assert "bad.go" in check.reason
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "status"),
+    [
+        ({"stdout": "use --force", "exit_code": 1}, CheckStatus.UNAVAILABLE),
+        ({"timed_out": True, "exit_code": 124, "stdout": "--yes"}, CheckStatus.UNAVAILABLE),
+        ({"stdout": "use --force"}, CheckStatus.VERIFIED),
+        ({"stdout": "no guard", "exit_code": 1}, CheckStatus.FAILED),
+    ],
+)
+def test_help_that_failed_does_not_show_a_guard(tmp_path, monkeypatch, kwargs, status):
+    outcome = _tool_outcome(
+        tmp_path,
+        monkeypatch,
+        _evaluator("cli.destructive"),
+        {"tool.txt": "x"},
+        config={"cli": {"command": ["tool"], "destructive_subcommands": ["rm"]}},
+        **kwargs,
+    )
+    [check] = outcome.checks
+    assert check.status is status, check.reason

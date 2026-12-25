@@ -1,11 +1,18 @@
 """The command line as a pipeline would use it: real processes, real exit codes."""
 
 import json
+import os
+import signal
+import socket
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
+
+from howlproof.cli import main
 
 FIXTURES = Path(__file__).parent / "fixtures"
 VULNERABLE = FIXTURES / "vulnerable_app"
@@ -17,6 +24,7 @@ EXIT_REQUIRES_HUMAN = 20
 EXIT_REJECT = 30
 EXIT_INSUFFICIENT = 40
 EXIT_USAGE = 2
+EXIT_INTERNAL = 3
 
 
 def howlproof(*arguments, expect=None):
@@ -529,3 +537,141 @@ def test_an_unknown_handoff_target_is_a_usage_error(rejected):
 def _ensure(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def _wait_for(condition, what):
+    for _ in range(500):
+        if condition():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _start_cli(tmp_path, arguments, *, ignore=None):
+    scratch = tmp_path / "tmpdir"
+    scratch.mkdir()
+    # Set here, so that a test run under nohup or in the background tests the same thing.
+    hangup = "SIG_IGN" if ignore == signal.SIGHUP else "SIG_DFL"
+    code = (
+        "import signal, sys; "
+        f"signal.signal(signal.SIGHUP, signal.{hangup}); "
+        "signal.signal(signal.SIGINT, signal.default_int_handler); "
+        "from howlproof.cli import main; sys.exit(main(sys.argv[1:]))"
+    )
+    command = [sys.executable, "-c", code]
+    process = subprocess.Popen(
+        [*command, *arguments],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "TMPDIR": str(scratch)},
+    )
+    return process, scratch
+
+
+def _replay_with_prepare(tmp_path, seconds):
+    """Start replay-fixed on a one-finding ledger with a prepare that records its pids."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for args in (["init", "-q"], ["add", "a.py"], [*identity, "commit", "-q", "-m", "c"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    ledger = tmp_path / "ledger"
+    ledger.mkdir()
+    finding = {"id": "HP-SEC-0001", "state": "VERIFIED_FIXED"}
+    record = {"counters": {}, "findings": {"f": finding}}
+    document = {"schema": "howlproof.ledger/v1", "artifacts": {"a": record}}
+    (ledger / "ledger.json").write_text(json.dumps(document), encoding="utf-8")
+    pids = tmp_path / "pids"
+    prepare = tmp_path / "prepare.sh"
+    prepare.write_text(f"#!/bin/sh\nsleep {seconds} & echo $$ $! > '{pids}'; wait\n")
+    prepare.chmod(0o700)
+    arguments = ["replay-fixed", "--ledger", str(ledger), "--repo", str(repo)]
+    arguments += ["--revision", "HEAD", "--prepare", str(prepare)]
+    return [*arguments, "--output-root", str(tmp_path / "out")], pids
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP", "SIGINT"])
+def test_a_terminating_signal_cleans_up_a_replay(tmp_path, name):
+    arguments, pids = _replay_with_prepare(tmp_path, 30)
+    process, scratch = _start_cli(tmp_path, arguments)
+    recorded = []
+    try:
+        _wait_for(lambda: pids.is_file() and pids.read_text().endswith("\n"), "prepare")
+        recorded = [int(value) for value in pids.read_text().split()]
+        process.send_signal(getattr(signal, name))
+        _, stderr = process.communicate(timeout=20)
+        assert process.returncode == EXIT_INTERNAL, stderr
+        assert "interrupted" in stderr
+        _wait_for(lambda: not any(map(_alive, recorded)), "the prepare processes to end")
+        assert not list(scratch.glob("howlproof-*"))
+    finally:
+        process.kill()
+        for pid in filter(_alive, recorded):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_an_ignored_hangup_stays_ignored(tmp_path):
+    arguments, pids = _replay_with_prepare(tmp_path, 1)
+    process, _ = _start_cli(tmp_path, arguments, ignore=signal.SIGHUP)
+    try:
+        _wait_for(lambda: pids.is_file(), "prepare")
+        process.send_signal(signal.SIGHUP)
+        _, stderr = process.communicate(timeout=30)
+        assert process.returncode == EXIT_INSUFFICIENT, stderr
+    finally:
+        process.kill()
+
+
+def test_a_terminating_signal_stops_the_contract_service(tmp_path):
+    artifact = tmp_path / "artifact"
+    artifact.mkdir()
+    pid_file = tmp_path / "service-pid"
+    code = f"import os,time; open({str(pid_file)!r},'w').write(str(os.getpid())); time.sleep(30)"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    contract = {
+        "schema_version": 1,
+        "artifact": "service",
+        "profiles": ["secrets.scan"],
+        "service": {"base_url": f"http://127.0.0.1:{port}", "start": [sys.executable, "-c", code]},
+    }
+    (artifact / "howlproof.yaml").write_text(json.dumps(contract), encoding="utf-8")
+    arguments = ["evaluate", str(artifact), "--evidence-root", str(tmp_path / "proof")]
+    process, scratch = _start_cli(tmp_path, arguments)
+    pid = 0
+    try:
+        _wait_for(lambda: pid_file.is_file() and pid_file.read_text(), "the service")
+        pid = int(pid_file.read_text())
+        process.send_signal(signal.SIGTERM)
+        _, stderr = process.communicate(timeout=20)
+        assert process.returncode == EXIT_INTERNAL, stderr
+        _wait_for(lambda: not _alive(pid), "the service to end")
+        assert not list(scratch.glob("howlproof-*"))
+    finally:
+        process.kill()
+        if pid and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_main_restores_the_signal_handlers(capsys):
+    before = [signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)]
+    assert main(["profiles"]) == 0
+    assert [signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)] == before
+
+
+def test_main_works_outside_the_main_thread(capsys):
+    codes = []
+    thread = threading.Thread(target=lambda: codes.append(main(["profiles"])))
+    thread.start()
+    thread.join(timeout=30)
+    assert codes == [0]

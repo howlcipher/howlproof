@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from howlproof.ledger import Ledger
+from howlproof.ledger import LEDGER_NAME, Ledger
 from howlproof.model import FindingState
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -175,6 +175,21 @@ def _current_result(
     return code
 
 
+def _unreplayed() -> list[str]:
+    """Verified fixes in any other committed ledger, which no replay here would ever check."""
+    found: list[str] = []
+    for path in sorted(DOGFOOD.parent.rglob(LEDGER_NAME)):
+        if path.parent == DOGFOOD:
+            continue
+        name = path.relative_to(DOGFOOD.parent.parent).as_posix()
+        found += [
+            f"{entry['id']} in {name}"
+            for entry in Ledger.open(path.parent).entries()
+            if entry.get("state") == FindingState.VERIFIED_FIXED.value
+        ]
+    return found
+
+
 def _compare(args: argparse.Namespace, table: list[str], notes: list[str]) -> int:
     recorded = Counter(
         entry["id"]
@@ -188,6 +203,12 @@ def _compare(args: argparse.Namespace, table: list[str], notes: list[str]) -> in
         notes.append(
             "the ledger's VERIFIED_FIXED findings are not the ones this script replays, so "
             f"nothing was replayed: {', '.join(differences)}"
+        )
+        return EXIT_FAILED
+    if others := _unreplayed():
+        notes.append(
+            "a committed ledger lists VERIFIED_FIXED findings that this script does not replay, "
+            f"so nothing was replayed: {', '.join(others)}"
         )
         return EXIT_FAILED
     howlboard = args.howlboard.absolute()

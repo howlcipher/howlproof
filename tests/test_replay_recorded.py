@@ -236,6 +236,28 @@ def test_duplicate_row_is_refused(tmp_path: Path, board: Path, stub: _Stub) -> N
     assert _run(tmp_path) == 1
 
 
+@pytest.mark.parametrize(("state", "code"), [("VERIFIED_FIXED", 1), ("FOUND", 0)])
+def test_fix_in_another_committed_ledger_fails_before_any_replay(
+    tmp_path: Path,
+    board: Path,
+    stub: _Stub,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    code: int,
+) -> None:
+    dogfood = tmp_path / "all"
+    dogfood.mkdir()
+    board.rename(dogfood / "howlboard")
+    monkeypatch.setattr(rr, "DOGFOOD", dogfood / "howlboard")
+    _ledger(dogfood / "other", {"HP-SEC-0042": state})
+
+    assert _run(tmp_path) == code
+    out = capsys.readouterr().out
+    assert (stub.requests == []) is bool(code)
+    assert ("HP-SEC-0042" in out and "other/ledger.json" in out) is bool(code)
+
+
 def test_ledger_without_fixed_findings_fails(tmp_path: Path, board: Path, stub: _Stub) -> None:
     (board / "ledger.json").unlink()
     assert _run(tmp_path) == 1

@@ -8,7 +8,7 @@ the same as a clean one.
 from __future__ import annotations
 
 import json
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from howlproof.evaluators import pyenv
 from howlproof.evaluators.code import transcript
@@ -16,10 +16,30 @@ from howlproof.model import Adversary, Confidence, Severity
 from howlproof.registry import Context, Evaluator, Outcome
 
 
+def _report(stdout: str, key: str) -> tuple[dict[str, Any], str]:
+    """A tool's JSON report, or why its output cannot be read as one.
+
+    Unreadable output must never be taken for an empty, and so clean, report.
+    """
+    try:
+        report = json.loads(stdout)
+    except (ValueError, RecursionError):
+        return {}, "its output is not JSON"
+    if not isinstance(report, dict) or not isinstance(report.get(key), list):
+        return {}, f"its output has no {key} list"
+    return report, ""
+
+
+def _first_three(items: list[str]) -> str:
+    more = f" and {len(items) - 3} more" if len(items) > 3 else ""
+    return ", ".join(items[:3]) + more
+
+
 class DependencyAudit(Evaluator):
     """pip-audit against the artifact's own resolved environment."""
 
     id = "deps.audit"
+    version = "2"
     adversary = Adversary.SECURITY
     tools: ClassVar[dict[str, list[str]]] = {"python3": ["python3", "--version"]}
 
@@ -63,16 +83,32 @@ class DependencyAudit(Evaluator):
         )
         if result.timed_out:
             return Outcome(checks=[self.unavailable("pip-audit did not finish within 900s")])
-        try:
-            report = json.loads(result.stdout or "{}")
-        except ValueError:
-            report = {}
-        vulnerable = [
-            dependency
-            for dependency in (report.get("dependencies") or [])
-            if dependency.get("vulns")
+        report, problem = _report(result.stdout, "dependencies")
+        dependencies = [row for row in report.get("dependencies", []) if isinstance(row, dict)]
+        vulnerable = [dependency for dependency in dependencies if dependency.get("vulns")]
+        # The artifact's own editable install is skipped on purpose.
+        unread = [
+            f"pip-audit did not audit {row.get('name')}: {row['skip_reason']}"
+            for row in dependencies
+            if row.get("skip_reason") and "editable" not in str(row["skip_reason"])
         ]
-        if result.ok and not vulnerable:
+        if not problem and not vulnerable:
+            if result.exit_code != 0:
+                problem = f"it exited with status {result.exit_code} and named no advisory"
+            elif unread:
+                problem = _first_three(unread)
+        if problem:
+            return Outcome(
+                checks=[
+                    self.unavailable(
+                        f"pip-audit did not give a usable report, so the dependencies were not "
+                        f"all audited: {problem}"
+                    )
+                ]
+            )
+        if unread:
+            limitation = f"some dependencies were not audited; {limitation}"
+        if not vulnerable:
             return Outcome(
                 checks=[
                     self.verified(
@@ -89,6 +125,7 @@ class DependencyAudit(Evaluator):
                     f"{len(vulnerable)} dependencies carry known advisories",
                     limitation,
                     evidence_refs=[ref],
+                    detail={"unread": unread} if unread else {},
                 )
             ],
             findings=[
@@ -112,6 +149,7 @@ class StaticAnalysis(Evaluator):
     """bandit over the artifact's own Python source."""
 
     id = "sast.bandit"
+    version = "2"
     adversary = Adversary.SECURITY
     tools: ClassVar[dict[str, list[str]]] = {"python3": ["python3", "--version"]}
 
@@ -145,6 +183,8 @@ class StaticAnalysis(Evaluator):
                 env.python,
                 "-m",
                 "bandit",
+                # Without it, a progress bar is written into the report above fifty files.
+                "-q",
                 "-r",
                 source,
                 "-ll",
@@ -160,11 +200,35 @@ class StaticAnalysis(Evaluator):
             "bandit's pattern catalogue at medium severity and above; it finds known shapes of "
             "insecure code, not logic or authority flaws"
         )
-        try:
-            report = json.loads(result.stdout or "{}")
-        except ValueError:
-            report = {}
-        issues = report.get("results") or []
+        report, problem = _report(result.stdout, "results")
+        # bandit exits 1 when it has findings; anything else means it did not run to its end.
+        if result.timed_out:
+            problem = "it did not finish within 900s"
+        elif result.exit_code not in (0, 1):
+            problem = f"it exited with status {result.exit_code}: {result.stderr.strip()[-300:]}"
+        issues = report.get("results", [])
+        errors = report.get("errors") or []
+        unparsed = [
+            str(error.get("filename")) if isinstance(error, dict) else str(error)
+            for error in (errors if isinstance(errors, list) else [errors])
+        ]
+        if not problem and unparsed and not issues:
+            problem = f"it could not parse {_first_three(unparsed)}"
+        if problem:
+            return Outcome(
+                checks=[
+                    self.unavailable(
+                        f"bandit did not give a usable report on {source}, so it was not "
+                        f"analysed: {problem}"
+                    )
+                ]
+            )
+        unread = [f"bandit could not parse {name}" for name in unparsed]
+        if unread:
+            limitation = (
+                f"bandit could not parse {len(unread)} file(s), which were not analysed; "
+                f"{limitation}"
+            )
         if not issues:
             return Outcome(
                 checks=[
@@ -181,6 +245,7 @@ class StaticAnalysis(Evaluator):
                     f"bandit reports {len(issues)} findings in {source}",
                     limitation,
                     evidence_refs=[ref],
+                    detail={"unread": unread} if unread else {},
                 )
             ],
             findings=[

@@ -131,6 +131,12 @@ Four of these are not passes and none of them is silent. Every check also record
 a `limitation`: one sentence saying what it does **not** establish. A missing tool
 never reads like a clean result.
 
+Neither does a tool that could not read its input. `sast.bandit`, `deps.audit`,
+`go.fmt` and `cli.destructive` are `UNAVAILABLE` when the tool gave no usable
+report, skipped what it was asked to read, or the help to be read failed. When
+they found problems as well, they stay `FAILED` and name what was not read, and
+`replay-fixed` does not report `STILL_FIXED` for them.
+
 ## Findings
 
 A finding carries a durable identifier (`HP-SEC-0041`), an adversary, an
@@ -265,6 +271,12 @@ howlproof replay-fixed \
   that revision `INCONCLUSIVE` with the reason. Other revisions are still replayed.
 - A path that is not an existing executable regular file is refused with exit `2`.
   A symlink to one is followed.
+- It also runs in the copy of the commit that verified a fix, when replay checks a
+  text search there (see `REGRESSED` below). That log is
+  `<output-root>/<run-id>/verified/<finding-id>/prepare.log`.
+- `SIGTERM` and `SIGHUP` end any command as Ctrl-C does: the prepare process, a
+  service the contract started and the temporary copies are cleaned up, and the
+  exit code is `3`. A `SIGHUP` that is ignored, as under `nohup`, stays ignored.
 - The last 20,000 characters of its output, with recognised secret patterns
   redacted, are written to `<output-root>/<run-id>/<sha[:12]>/prepare.log`.
   Redaction is best effort, so do not print credentials.
@@ -292,7 +304,8 @@ howlproof replay-fixed \
   `2` before anything is replayed. So is a finding without a string `id`, with a
   `state`, `severity`, `adversary`, `first_seen_run`, `last_seen_run` or
   `first_seen_commit` that is not a string, or with a `history` that is not a
-  list of objects. Other commands refuse it too.
+  list of objects, and an artifact whose `counters` is not an object of integers.
+  Other commands refuse it too.
 - A ledger is tied to the repository: the commit recorded in the historical
   bundle's `target.json` must exist in `--repo`. Otherwise the item is
   `INCONCLUSIVE`, nothing is replayed or evaluated for it, and the reason says
@@ -309,20 +322,28 @@ howlproof replay-fixed \
   Otherwise it is `INCONCLUSIVE`. A file at the very top does not end that way, so
   for an older bundle make sure `--repo` is the directory you evaluated.
 - An item is `REGRESSED` when the recorded reproduction is confirmed or the
-  original fingerprint is raised again. It is `STILL_FIXED` when neither happens,
-  the original check was emitted, every check of its evaluator is `VERIFIED` or
-  `FAILED`, every finding those checks raise is recorded in the historical bundle
-  as another finding, and every `FAILED` check raised at least one of them. Those
-  ids are listed in `other_open_findings` and in the reason; a check that is
-  `FAILED` still fails for them, and `limitation` says so. A finding that the
-  bundle does not record may be the same defect in a new form, so the item is
-  `INCONCLUSIVE` and the reason names its rule and location. A check that names
-  an escaper nobody read (`markup.escaping`) is also `INCONCLUSIVE`. `STILL_FIXED`
-  also requires that the check saw the finding's file, as described further below.
+  original fingerprint is raised again, with one exception. A recorded text
+  search (`file_probe`) can also match the repaired code, such as a password
+  replaced by `changeme`. So when only such searches confirmed and the
+  fingerprint was not raised, replay repeats them once on the commit that
+  verified the fix. If they confirm there too, they are set aside, the reason
+  says so, and the evaluator decides alone. If they do not, or that commit
+  cannot be read or prepared, the item stays `REGRESSED` and the reason says
+  which. The commit must come from a verification made in a Git work tree with
+  no uncommitted changes.
+- An item is `STILL_FIXED` when it is not `REGRESSED`, the original check ran,
+  every check of its evaluator is `VERIFIED` or `FAILED`, no check says it
+  left something unread, every finding those checks raise is recorded in the
+  historical bundle as another finding, and every `FAILED` check raised at
+  least one of them. Those ids are listed in `other_open_findings` and in the
+  reason; a check that is `FAILED` still fails for them, and `limitation` says
+  so. A finding that the bundle does not record may be the same defect in a
+  new form, so the item is `INCONCLUSIVE` and the reason names its rule and
+  location. A check that names an escaper nobody read (`markup.escaping`) is
+  also `INCONCLUSIVE`. `STILL_FIXED` also requires that the check saw the
+  finding's file, as described further below.
 - Fingerprints ignore line numbers, so a second instance of a recorded finding
-  with the same rule, file and summary is not told apart from the first. A
-  reproduction only matches what it recorded: some, such as the text match of
-  `markup.escaping`, can still be confirmed after a fix that keeps that text.
+  with the same rule, file and summary is not told apart from the first.
 - A recorded step with no file path, or one that describes a write (a `pointer`),
   asserts nothing, so it can neither confirm nor rule out a regression.
 - Unknown or invalid Git revisions are refused with exit `2` before anything is
@@ -434,7 +455,7 @@ as an artifact, also after a failure.
 | `0` | The controls held and every finding is `STILL_FIXED` at the current revision |
 | `30` | A finding is `REGRESSED` at the current revision |
 | `40` | A finding is `INCONCLUSIVE` at the current revision. This is not a pass |
-| `1` | A control failed, the replayed finding ids are not the ledger's, there is nothing to replay, or the script stopped on an error |
+| `1` | A control failed, the replayed finding ids are not the ledger's, another ledger below `dogfood/` has a `VERIFIED_FIXED` finding, there is nothing to replay, or the script stopped on an error |
 | `4` | `dogfood/howlboard` changed during the run |
 
 If the current replay ends without a report, the script exits with its code, such
