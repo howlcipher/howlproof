@@ -85,6 +85,27 @@ def test_normal_subdirectory_keeps_git_discovery(tmp_path):
     target.verify_unchanged()
 
 
+@pytest.mark.parametrize(("below", "prefix"), [(".", ""), ("sub", "sub/"), ("sub/in", "sub/in/")])
+def test_description_records_the_directory_below_the_work_tree(tmp_path, below, prefix):
+    repo = tmp_path / "repo"
+    _repository(repo, "*.log\n")
+    (repo / below).mkdir(parents=True, exist_ok=True)
+    (repo / below / "app.py").write_text("value = None\n", encoding="utf-8")
+
+    target = Target.prepare(repo / below, tmp_path / "workspace")
+
+    assert target.describe()["git_prefix"] == prefix
+
+
+def test_description_without_git_has_no_prefix(tmp_path):
+    (tmp_path / "plain").mkdir()
+    (tmp_path / "plain" / "app.py").write_text("value = None\n", encoding="utf-8")
+
+    target = Target.prepare(tmp_path / "plain", tmp_path / "workspace")
+
+    assert "git_prefix" not in target.describe()
+
+
 def test_reads_record_whether_the_whole_file_was_seen(tmp_path):
     root = tmp_path / "target"
     (root / "sub").mkdir(parents=True)

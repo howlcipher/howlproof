@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Fix six cases where replay or `markup.escaping` said more than the evidence
+showed. The evaluator, now version 3, counts only entities in the string literals
+of an escaper's own definition and of constants it names, so a comment, a regular
+expression or the next function no longer counts. An escaper that no declared
+source defines makes the check `UNAVAILABLE`, and keeps a replay from reporting
+`STILL_FIXED` even when other recorded findings keep the check `FAILED`.
+`replay-fixed` replays the directory that was evaluated, not the whole
+repository, and `target.json` records it as `git_prefix`. `--output-root` in any
+work tree of the repository, and a ledger finding with a field of the wrong kind,
+are refused with exit `2`. The weekly job names `HP-SEC-0006` and `HP-SEC-0007`
+and fails when the ledger's `VERIFIED_FIXED` ids differ.
+
 Report `STILL_FIXED` from `howlproof replay-fixed` only when the check saw the
 finding's file. A file the check did not read, read only in part, or that holds a
 NUL byte is `INCONCLUSIVE`, and so is a file that is gone unless the verified fix

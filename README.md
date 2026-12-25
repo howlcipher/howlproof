@@ -219,6 +219,10 @@ howlproof replay-fixed \
   --json
 ```
 
+`--repo` is the directory that was evaluated. If you ran `howlproof evaluate` on
+a subdirectory, pass that subdirectory: only its tree is replayed, and paths are
+relative to it. A revision that does not hold the directory is `INCONCLUSIVE`.
+
 Use `--artifact <name>` to restrict replay to one artifact identity, `--config
 <path>` to supply an explicit contract, and `--allow-network` only when a
 replayed evaluator requires network access.
@@ -249,8 +253,8 @@ howlproof replay-fixed \
 - It runs with your permissions, like the contract's service command. It is not
   sandboxed: it, and any code of the revision that it builds, can write anywhere
   you can, including `--repo` and `--ledger`. Replay only revisions you trust.
-- Its working directory is the revision copy, which is not a Git work tree, and
-  `HOWLPROOF_REVISION` holds the full commit id.
+- Its working directory is the revision copy (of the directory `--repo` names),
+  which is not a Git work tree, and `HOWLPROOF_REVISION` holds the full commit id.
 - It may add files. It may not change or remove a file that came from the
   revision. Contents are compared before and after, not permission bits; a file
   replaced by a symlink or other non-regular file counts as changed.
@@ -278,13 +282,17 @@ howlproof replay-fixed \
   `2`). A symlink directly under the filesystem root, such as `/home` on Fedora
   Atomic, is allowed; any other symlink in these paths is refused. When `--repo`
   lies inside a repository, `--output-root` must also be separate from that
-  repository's work tree and Git directories. If Git cannot report them, or finds
-  no repository at `--repo`, the run is refused with exit `2`. When `--repo` is
-  itself a Git directory, a work tree is known only if that directory is, or lies
-  in, one named `.git`.
+  repository's Git directories and every work tree that `git worktree list`
+  reports (this needs Git 2.36 or newer). If Git cannot report them, or finds no
+  repository at `--repo`, the run is refused with exit `2`. When `--repo` is a Git
+  directory kept apart from its work tree (`--separate-git-dir`), Git does not
+  report that work tree.
 - A ledger in which an artifact, its `findings` or a finding is not an object, or
   whose artifacts hold text that cannot be written as UTF-8, is refused with exit
-  `2` before anything is replayed. Other commands refuse it too.
+  `2` before anything is replayed. So is a finding without a string `id`, with a
+  `state`, `severity`, `adversary`, `first_seen_run`, `last_seen_run` or
+  `first_seen_commit` that is not a string, or with a `history` that is not a
+  list of objects. Other commands refuse it too.
 - A ledger is tied to the repository: the commit recorded in the historical
   bundle's `target.json` must exist in `--repo`. Otherwise the item is
   `INCONCLUSIVE`, nothing is replayed or evaluated for it, and the reason says
@@ -292,6 +300,14 @@ howlproof replay-fixed \
   (wrong repository or shallow clone). `--artifact` selects one artifact of a
   shared ledger. This shows that the repository holds that commit, not that a
   selected revision descends from it.
+- A finding is also tied to the directory. `target.json` records it as
+  `git_prefix` (`""` at the top of the work tree, `"svc/"` below it). If it
+  differs from that of `--repo`, the item is `INCONCLUSIVE` and the reason names
+  both. An older bundle has no `git_prefix`. It is accepted when its finding
+  names no file, or when its recorded commit holds that file below the directory
+  of `--repo` and no other path of the commit ends with `/` plus the file's path.
+  Otherwise it is `INCONCLUSIVE`. A file at the very top does not end that way, so
+  for an older bundle make sure `--repo` is the directory you evaluated.
 - An item is `REGRESSED` when the recorded reproduction is confirmed or the
   original fingerprint is raised again. It is `STILL_FIXED` when neither happens,
   the original check was emitted, every check of its evaluator is `VERIFIED` or
@@ -300,8 +316,9 @@ howlproof replay-fixed \
   ids are listed in `other_open_findings` and in the reason; a check that is
   `FAILED` still fails for them, and `limitation` says so. A finding that the
   bundle does not record may be the same defect in a new form, so the item is
-  `INCONCLUSIVE` and the reason names its rule and location. `STILL_FIXED` also
-  requires that the check saw the finding's file, as described further below.
+  `INCONCLUSIVE` and the reason names its rule and location. A check that names
+  an escaper nobody read (`markup.escaping`) is also `INCONCLUSIVE`. `STILL_FIXED`
+  also requires that the check saw the finding's file, as described further below.
 - Fingerprints ignore line numbers, so a second instance of a recorded finding
   with the same rule, file and summary is not told apart from the first. A
   reproduction only matches what it recorded: some, such as the text match of
@@ -348,9 +365,9 @@ howlproof replay-fixed \
     binary and UTF-16 files do;
   - the finding's file is gone, including when a directory has taken its place,
     unless the fix removed it. That needs an intact verification bundle in the
-    ledger directory, made in a Git work tree with no uncommitted changes, whose
-    commit is in `--repo` and does not hold the file, while the commit recorded
-    with the finding does.
+    ledger directory, made on the same directory in a Git work tree with no
+    uncommitted changes, whose commit is in `--repo`, holds that directory and
+    does not hold the file, while the commit recorded with the finding does.
 - These rules never change a `REGRESSED` item. A URL path, as in an HTTP check's
   finding, is not treated as a file.
 - A defect that moved to another file while the old file stays is not followed.
@@ -658,6 +675,23 @@ It checks the two Markdown handoffs separately.
   It does not prove a value reaches that context. The browser-level
   `web.dom_injection` check exists to close that gap, and needs a running service
   and a declared payload.
+- `markup.escaping` reads an escaper lexically. A character counts as handled when
+  its entity is in a string literal of the definition, or of a constant that the
+  definition names and the same file defines. Comments, JavaScript regular
+  expressions and Python docstrings do not count. The definition is its first line
+  and the following lines that are blank, indented deeper, only closing brackets,
+  or start with `{`, `)` or `]`, at most 2,000 characters. It ends sooner where its
+  body or statement closes, so what follows on that line does not count. An
+  escaper that builds its entities from character codes, or calls a library such
+  as `html.escape`, is reported as inadequate, because its text does not show what
+  it escapes.
+- `view/esc` and `utils.esc` are looked up as `esc`. Definitions in the file of
+  the use come first, otherwise all in the declared sources, and each of them must
+  handle the character. Only `function`, `const`, `let`, `var`, `def` and `defun`
+  definitions are found. If an escaper used inside a JavaScript string has none,
+  the check is `UNAVAILABLE`, or stays `FAILED` for other issues and names it in
+  its limitation. In both cases `replay-fixed` reports `INCONCLUSIVE` rather than
+  `STILL_FIXED`.
 - `ai.promptinjection` runs a fixed corpus of five strings. Model behaviour is not
   deterministic between runs, so a clean result is reported at the confidence it
   deserves and a finding from it is never `CONFIRMED`.
