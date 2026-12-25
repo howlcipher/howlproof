@@ -9,17 +9,20 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import socket
 import subprocess
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Thread
 from typing import IO, TYPE_CHECKING, Any, Self
 from urllib.parse import urlsplit
 
-from howlproof.process import stop
+from howlproof.listeners import Owner, listener_owner, marked_processes
+from howlproof.process import stop, stop_detached
 from howlproof.target import TargetError
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle only matters for type checking
@@ -29,6 +32,12 @@ DEFAULT_HTTP_TIMEOUT = 15
 
 #: Requests only ever reach an artifact this evaluation started on this machine.
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+PROC = Path("/proc")
+#: Set in the service's environment, so a process that detaches is still known as ours.
+TOKEN_VARIABLE = "HOWLPROOF_SERVICE_TOKEN"
+#: Long enough for a service that could not bind to exit, when the listener cannot be read.
+UNREAD_OWNER_PAUSE_SECONDS = 0.5
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -123,9 +132,12 @@ def port_is_free(base_url: str) -> bool:
     parts = urlsplit(base_url)
     host = parts.hostname or "127.0.0.1"
     port = parts.port or 80
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-        probe.settimeout(2)
-        return probe.connect_ex((host, port)) != 0
+    # Every address of the host is tried: `localhost` can lead to ::1 as well as 127.0.0.1.
+    try:
+        with socket.create_connection((host, port), timeout=2):
+            return False
+    except OSError:
+        return True
 
 
 class ServiceRunner:
@@ -137,6 +149,9 @@ class ServiceRunner:
         self.process: subprocess.Popen[str] | None = None
         self.running = False
         self.note = ""
+        #: Another process holds the port, so nothing there says anything about the artifact.
+        self.displaced = False
+        self.marker = ""
         self.base_url = self.config.base_url if self.config else ""
         self.startup_log = ""
         self.log_reader: Thread | None = None
@@ -146,16 +161,19 @@ class ServiceRunner:
             self.note = "no service is declared, so live adversaries have nothing to attack"
             return self
         if not port_is_free(self.config.base_url):
+            self.displaced = True
             self.note = (
                 f"{self.config.base_url} is already in use; refusing to attack a process this "
                 "evaluation did not start"
             )
             return self
+        self.marker = f"{TOKEN_VARIABLE}={secrets.token_hex(16)}"
         try:
             workdir = self.context.target.working_directory(self.config.workdir)
             self.process = subprocess.Popen(
                 list(self.config.start),
                 cwd=str(workdir),
+                env={**os.environ, TOKEN_VARIABLE: self.marker.partition("=")[2]},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -170,7 +188,25 @@ class ServiceRunner:
         self.log_reader = Thread(target=self._capture_log, args=(self.process.stdout,), daemon=True)
         self.log_reader.start()
         try:
-            if self._await_ready():
+            answered = self._await_ready()
+            owner = self._owner() if answered else None
+            if owner is Owner.UNKNOWN:
+                time.sleep(UNREAD_OWNER_PAUSE_SECONDS)
+            if owner is Owner.FOREIGN:
+                self.displaced = True
+                self.note = (
+                    f"{self.config.base_url} is answered by a process this evaluation did not "
+                    "start; refusing to attack it"
+                )
+                self.stop()
+            elif owner is Owner.UNKNOWN and self.process.poll() is not None:
+                self.displaced = True
+                self.note = (
+                    f"{self.config.base_url} is answered although the declared service has "
+                    "exited; refusing to attack a process this evaluation did not start"
+                )
+                self.stop()
+            elif answered:
                 self.running = True
                 self._seed()
             else:
@@ -206,6 +242,18 @@ class ServiceRunner:
             time.sleep(0.25)
         return False
 
+    def _owner(self) -> Owner:
+        """Whether what answered is what we started; asked before anything else is sent."""
+        assert self.config is not None and self.process is not None
+        parts = urlsplit(self.config.base_url)
+        return listener_owner(
+            PROC,
+            parts.hostname or "127.0.0.1",
+            parts.port or 80,
+            self.process.pid,
+            self.marker,
+        )
+
     def _seed(self) -> None:
         assert self.config is not None
         if not self.config.seed:
@@ -231,6 +279,8 @@ class ServiceRunner:
         if self.process is None:
             return
         stop(self.process)
+        # What left the process group would keep the port, and outlive the evaluation.
+        stop_detached(lambda: marked_processes(PROC, self.marker))
         if self.log_reader is not None:
             self.log_reader.join(timeout=3)
         self.process = None
@@ -239,5 +289,6 @@ class ServiceRunner:
     def restart(self) -> bool:
         """Stop and start again, for the reliability adversary's recovery probe."""
         self.stop()
+        self.note, self.displaced = "", False
         entered = self.__enter__()
         return entered.running

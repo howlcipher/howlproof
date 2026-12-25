@@ -6,7 +6,9 @@ text and attribute values, and insufficient inside a JavaScript string literal i
 event-handler attribute, where a single quote ends the string and the rest is code.
 
 This check reads the artifact's own escape function to learn which characters it
-actually handles, then finds interpolations whose context needs more than that.
+actually handles, and whether as HTML entities or as JavaScript escapes, then finds
+interpolations whose context needs more than that. The browser decodes the entities of an
+attribute before its script runs, so only a JavaScript escape keeps a quote in a string there.
 """
 
 from __future__ import annotations
@@ -15,9 +17,10 @@ import ast
 import re
 import warnings
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import Any
+from typing import Any, NamedTuple
 
 from howlproof.model import (
     Adversary,
@@ -37,6 +40,27 @@ ENTITY_FORMS: dict[str, tuple[str, ...]] = {
     '"': ("&quot;", "&#34;", "&#034;", "&#x22;"),
     "'": ("&#39;", "&#039;", "&apos;", "&#x27;"),
 }
+#: The JavaScript escapes that do the same inside a string in an event handler, compared with
+#: the value of a literal. `\\"` is not one for the double quote, which still ends the attribute.
+SCRIPT_FORMS: dict[str, tuple[str, ...]] = {
+    "'": ("\\'", "\\x27", "\\u0027"),
+    "\\": ("\\\\", "\\x5c", "\\u005c"),
+    '"': ("\\x22", "\\u0022"),
+    "&": ("\\x26", "\\u0026"),
+}
+#: Put before a character, it stands for that character's JavaScript escape, so that both
+#: kinds of escape are followed through constants, maps and helpers as one set.
+SCRIPT = "js"
+CHARACTERS = frozenset(ENTITY_FORMS) | frozenset(SCRIPT_FORMS)
+EVERY = CHARACTERS | {SCRIPT + character for character in CHARACTERS}
+#: One escape in a string literal.
+LITERAL_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|(.))", re.DOTALL)
+#: What puts a backslash in front of the match: in a JavaScript replacement string, and in
+#: the value of a Python one.
+BACKSLASHED_MATCH = {
+    "c": re.compile(r"\\\$[&1-9<]"),
+    "python": re.compile(r"(?<!\\)\\\\\\(?:[1-9]|g<)"),
+}
 
 EVENT_ATTRIBUTE = re.compile(r"\bon[a-z]{3,15}\s*=\s*\\?\"", re.IGNORECASE)
 INTERPOLATION = re.compile(r"\$\{|\(call\s+|\"\s*\(|\+\s*[A-Za-z_]|%s|\{\{")
@@ -51,8 +75,59 @@ DEFINITION_FORMS = (
 #: Files whose comments start with ";" and whose strings use only double quotes.
 LISP_SUFFIXES = (".howl", ".lisp", ".lsp", ".cl", ".el", ".clj", ".cljs", ".scm", ".rkt")
 BODY_WINDOW = 2000
-ATTRIBUTE_WINDOW = 400
 STRING_WINDOW = 300
+#: Pages: text, except for their scripts. A file that starts like one is one, whatever its name.
+PAGE_SUFFIXES = (
+    *(".html", ".htm", ".xhtml", ".xml", ".svg", ".vue", ".svelte"),
+    *(".j2", ".jinja", ".hbs", ".mustache", ".njk", ".twig", ".liquid", ".gohtml", ".tmpl"),
+    *(".ejs", ".erb"),
+)
+PAGE_START = re.compile(r"\s*(?:<(?!\?(?:php|=))|\{[{%])")
+SCRIPT_BLOCK = re.compile(r"<script\b([^>]{0,500})>(.*?)(?=</script|\Z)", re.IGNORECASE | re.DOTALL)
+#: The type of a script block that holds text or data and no code.
+TEXT_TYPE = re.compile(
+    r"""\btype\s*=\s*["']?(?!module|(?:text|application)/(?:java|ecma|type)script|text/babel)\w""",
+    re.IGNORECASE,
+)
+#: What matters in the text of a handler: placeholders, tags that print nothing, comments, and
+#: quotes, which the browser also reads where they are written as entities.
+TEXT_MARK = re.compile(
+    r"""(?P<value>\$\{|\{\{|<%[=-]|%s)|(?P<tag>\{[%#]|<%)|(?P<comment>/[/*]|\*/|\n|(?<!\\)\\n)"""
+    r"""|(?<!\\)(?P<slashes>\\*)(?:(?P<quote>["'`])|&(?i:(?P<double>quot|#0*34|#x0*22)"""
+    r"""|apos|#0*39|#x0*27);)"""
+)
+CLOSERS = {"{{": "}}", "{%": "%}", "{#": "#}", "<%": "%>", "<%=": "%>", "<%-": "%>"}
+#: How each comment in a script ends.
+COMMENTS = {"/*": "*/", "//": "\n"}
+#: What joins the literal before it to more text. A comma does so only in a list of literals.
+JOIN = re.compile(r"""["'`)\]\s]*(?:\+|(?P<comma>,)|\.concat\()|\$\{""")
+#: A method called on the literal before it, and the one that makes that literal a separator.
+METHOD = re.compile(r"""["'`)\]\s]*\.\w+\(""")
+SEPARATOR = re.compile(r"""["']+\s*\.join\(""")
+#: What at the end of a line, or at the start of the next, shows that the statement goes on.
+OPERATORS = "+-*/%=&|^?:<>,."
+#: What matters in the code between the literals that make up a handler.
+CODE_MARK = re.compile(r"[()\[\]{};\n]")
+#: A name in that code, which the prefix of a Python string and a constant are not.
+CODE_NAME = re.compile(
+    r"""(?<![\w$])(?![rRbBfFuU]{1,2}["']|(?:true|false|null|undefined|True|False|None)\b)"""
+    r"[A-Za-z_$]"
+)
+#: A quoted constant, for text that was not read as code.
+CONSTANT = re.compile(r"""'[^'\n]*'|"[^"\n]*"|`[^`$]*`""")
+#: What separates the parts of an expression, and what becomes of the parts before it: the
+#: terms of a sum all reach the result, a condition does not. Templates join with `~`.
+PART_MARK = re.compile(
+    r"\.concat\(|[()\[\]{}]|\?\?|\?(?!\.)|\|\||&&|[+,:~]|(?<![\w$.])(?:if|else|or|and)(?![\w$])"
+)
+ENDS_BRANCH = (",", ":", "if")
+ENDS_CONDITION = ("?", "else")
+ENDS_ALTERNATIVE = ("||", "??", "or")
+ENDS_GUARD = ("&&", "and")
+#: How deep parts are read inside parts, which bounds the work for a hostile file.
+PART_LEVELS = 12
+#: The Lisp functions whose arguments all reach the result.
+LISP_JOINS = ("list", "str_join", "str", "concat", "string-append", "+")
 #: What declares a name, per dialect. Lisp definitions and Python module names are global.
 DECLARATIONS = {
     "c": re.compile(
@@ -104,7 +179,7 @@ class MarkupEscaping(Evaluator):
     """Check that the artifact's escaping is adequate for the context each value lands in."""
 
     id = "markup.escaping"
-    version = "3"
+    version = "4"
     adversary = Adversary.SECURITY
 
     def applicable(self, context: Context) -> tuple[bool, str]:
@@ -136,9 +211,7 @@ class MarkupEscaping(Evaluator):
         issues: list[dict[str, Any]] = []
         unread: list[str] = []
         for source in lexed:
-            found, undefined = _js_string_contexts(
-                source.name, source.content, markup.escape_functions, definitions
-            )
+            found, undefined = _js_string_contexts(source, markup.escape_functions, definitions)
             issues.extend(found)
             unread.extend(undefined)
             issues.extend(_unescaped_sinks(source.name, source.content, markup))
@@ -236,6 +309,7 @@ class _Source:
     ``code`` is as long as ``content``, with comments and the insides of string and regular
     expression literals blanked. ``strings`` spans the insides of the string literals, in order,
     and ``patterns`` maps the opening slash of each regular expression to its closing one.
+    A page is read as one literal between its scripts; ``texts`` holds where those start.
 
     The cached indexes are built once, so reading a large file stays linear.
     """
@@ -246,10 +320,15 @@ class _Source:
     code: str
     strings: list[tuple[int, int]]
     patterns: dict[int, int]
+    texts: frozenset[int] = frozenset()
 
     @cached_property
     def newlines(self) -> list[int]:
         return [match.start() for match in re.finditer("\n", self.content)]
+
+    @cached_property
+    def string_starts(self) -> list[int]:
+        return [start for start, _ in self.strings]
 
     @cached_property
     def string_ends(self) -> list[int]:
@@ -375,6 +454,7 @@ _Node = tuple[frozenset[str], list[tuple[tuple[str, int], frozenset[str]]]]
 class _Definition:
     """One definition of an escaper and the characters its string literals handle.
 
+    ``escapes`` are those written as entities and ``script_escapes`` as JavaScript escapes.
     ``alias`` is the name it stands for when it only names something else.
     """
 
@@ -382,15 +462,21 @@ class _Definition:
     line: int
     escapes: frozenset[str]
     alias: str | None = None
+    script_escapes: frozenset[str] = frozenset()
 
 
 def _lex(name: str, content: str) -> _Source:
     """Separate code from comments and literals. A lexical reading, not a parser."""
     lowered = name.lower()
+    if lowered.endswith(PAGE_SUFFIXES) or PAGE_START.match(content):
+        return _lex_page(name, content)
     if lowered.endswith(LISP_SUFFIXES):
-        dialect = "lisp"
-    else:
-        dialect = "python" if lowered.endswith(".py") else "c"
+        return _lex_code(name, content, "lisp")
+    return _lex_code(name, content, "python" if lowered.endswith(".py") else "c")
+
+
+def _lex_code(name: str, content: str, dialect: str) -> _Source:
+    """Read a file, or the script block of a page, as code of one dialect."""
     line_comment = {"lisp": ";", "python": "#", "c": "//"}[dialect]
     code = list(content)
     strings: list[tuple[int, int]] = []
@@ -414,6 +500,10 @@ def _lex(name: str, content: str) -> _Source:
             end = size if end < 0 else end
             blank(index, end)
             index = end
+        elif dialect == "python" and content.startswith("\\\n", index):
+            # The statement goes on in the next line, so to the code this is one line.
+            code[index : index + 2] = "  "
+            index += 2
         elif dialect == "c" and content.startswith("/*", index):
             end = content.find("*/", index + 2)
             end = size if end < 0 else end + 2
@@ -472,6 +562,31 @@ def _lex(name: str, content: str) -> _Source:
                 after_condition = brackets.pop() if brackets else False
             index += 1
     return _Source(name, content, dialect, "".join(code), strings, patterns)
+
+
+def _lex_page(name: str, content: str) -> _Source:
+    """Read a page as one long literal, except for the code in its script blocks."""
+    code = "\n".join(" " * len(line) for line in content.split("\n"))
+    pieces: list[str] = []
+    strings: list[tuple[int, int]] = []
+    patterns: dict[int, int] = {}
+    texts: set[int] = set()
+    position = 0
+    for block in SCRIPT_BLOCK.finditer(content):
+        if TEXT_TYPE.search(block[1]):
+            continue
+        start, end = block.span(2)
+        script = _lex_code(name, content[start:end], "c")
+        texts.add(position)
+        strings.append((position, start))
+        strings += [(first + start, last + start) for first, last in script.strings]
+        patterns |= {first + start: last + start for first, last in script.patterns.items()}
+        pieces += [code[position:start], script.code]
+        position = end
+    texts.add(position)
+    strings.append((position, len(content)))
+    pieces.append(code[position:])
+    return _Source(name, content, "c", "".join(pieces), strings, patterns, frozenset(texts))
 
 
 def _regex_may_start(content: str, code: list[str], index: int, after_condition: bool) -> bool:
@@ -629,19 +744,68 @@ def _extent(source: _Source, start: int, kind: str) -> int:
     return end if closed is None else closed
 
 
+def _literal_value(source: _Source, first: int, text: str) -> str:
+    """What the literal text that starts at first stands for, once its escapes are read."""
+    python = source.dialect == "python"
+    if python and re.search(
+        r"""[rR][bBfF]?["']{1,3}$""", source.content[max(0, first - 5) : first]
+    ):
+        return text
+
+    def read(match: re.Match[str]) -> str:
+        number = match[1] or match[2]
+        if number:
+            return chr(int(number, 16))
+        # Python keeps the backslash of an escape it does not know.
+        return match[0] if python and match[3] not in "\\'\"" else str(match[3])
+
+    return LITERAL_ESCAPE.sub(read, text)
+
+
+def _script_escapes(source: _Source, first: int, last: int) -> set[str]:
+    """The characters that the literal between first and last writes as JavaScript escapes."""
+    before = source.code[max(0, first - 30) : first]
+    if source.dialect == "python" and re.search(
+        r"""\bre\.(?:subn?|compile)\(\s*[rRbB]*["']+$""", before
+    ):
+        # A regular expression says what to look for, not what to write.
+        return set()
+    value = _literal_value(source, first, source.content[first:last]).lower()
+    found = {
+        character
+        for character, forms in SCRIPT_FORMS.items()
+        if any(form in value for form in forms)
+    }
+    index = bisect_right(source.replacements, first, key=lambda call: call[0]) - 1
+    if index >= 0 and first < source.replacements[index][1]:
+        # `"\\$&"`, or a callback's `"\\" + c` and `\\${c}`.
+        backslashed = BACKSLASHED_MATCH.get(source.dialect)
+        joined = value.endswith("\\") and not value.endswith("\\\\")
+        if (backslashed and backslashed.search(value)) or (
+            joined and re.match(r"""["'`]?\s*\+|\$\{""", source.content[last : last + 20])
+        ):
+            found |= {"'", "\\"}
+    return found
+
+
 def _entities(source: _Source, start: int, end: int) -> list[tuple[int, str]]:
-    """Each entity in a string literal between start and end: where it is, and its character."""
+    """Each escape in a string literal between start and end: where it is, and what it handles.
+
+    An entity handles its character, a JavaScript escape its character after ``SCRIPT``.
+    """
     found: list[tuple[int, str]] = []
     for index in range(bisect_right(source.string_ends, start), len(source.strings)):
         first, last = source.strings[index]
         if first >= end:
             break
-        text = source.content[max(first, start) : min(last, end)].lower()
+        first, last = max(first, start), min(last, end)
+        text = source.content[first:last].lower()
         found.extend(
-            (max(first, start), character)
+            (first, character)
             for character, forms in ENTITY_FORMS.items()
             if any(form in text for form in forms)
         )
+        found.extend((first, SCRIPT + item) for item in _script_escapes(source, first, last))
     return found
 
 
@@ -673,8 +837,9 @@ def _matched(pattern: str) -> frozenset[str]:
             warnings.simplefilter("ignore")
             compiled = re.compile(pattern)
     except (re.error, OverflowError, RecursionError):
-        return frozenset(ENTITY_FORMS)
-    return frozenset(character for character in ENTITY_FORMS if compiled.search(character))
+        return EVERY
+    matched = [character for character in CHARACTERS if compiled.search(character)]
+    return frozenset(matched) | {SCRIPT + character for character in matched}
 
 
 def _literal_pattern(source: _Source, position: int) -> str | None:
@@ -727,7 +892,6 @@ def _node(source: _Source, start: int, end: int) -> _Node:
     )
     body = source.code[start:end]
     bound = _bound_names(body, source.dialect)
-    every = frozenset(ENTITY_FORMS)
     first = bisect_left(source.replacements, (start,))
     calls = source.replacements[first : bisect_left(source.replacements, (end,))]
     maps = source.maps[bisect_right(source.maps, (start, end)) : bisect_left(source.maps, (end,))]
@@ -736,7 +900,7 @@ def _node(source: _Source, start: int, end: int) -> _Node:
         """What can be reached through position, or None inside a local map."""
         if any(opening <= position <= closing for at, opening, closing in maps if at > start):
             return None
-        found = every
+        found = EVERY
         for first, last, characters in calls:
             if first <= position < last:
                 found &= characters
@@ -853,15 +1017,19 @@ def _definitions(source: _Source, function: str) -> list[_Definition]:
             if kind == "statement":
                 aliases[start] = _alias(source, start, match.end())
     _solve(source, [key for _, used in found.values() for key, _ in used])
-    return [
-        _Definition(
-            source.name,
-            bisect_left(source.newlines, start) + 1,
-            _value(source, found[start]),
-            aliases.get(start),
+    result = []
+    for start in sorted(found):
+        handled = _value(source, found[start])
+        result.append(
+            _Definition(
+                source.name,
+                bisect_left(source.newlines, start) + 1,
+                handled & frozenset(ENTITY_FORMS),
+                aliases.get(start),
+                frozenset(item[len(SCRIPT) :] for item in handled if item.startswith(SCRIPT)),
+            )
         )
-        for start in sorted(found)
-    ]
+    return result
 
 
 def _follow_aliases(
@@ -885,122 +1053,476 @@ def _follow_aliases(
             if name not in named:
                 named[name] = [end for source in lexed for end in _definitions(source, name)]
             unread += [end.alias for end in named[name] if end.alias]
-            ends += [end.escapes for end in named[name] if not end.alias]
-        return replace(item, escapes=frozenset.intersection(*ends)) if ends else item
+            ends += [end for end in named[name] if not end.alias]
+        if not ends:
+            return item
+        escapes, scripts = _handled(ends)
+        return replace(item, escapes=escapes, script_escapes=scripts)
 
     return {name: [follow(item) for item in found] for name, found in definitions.items()}
 
 
+def _handled(definitions: list[_Definition]) -> tuple[frozenset[str], frozenset[str]]:
+    """The entity and the script escapes that every one of these definitions writes."""
+    return (
+        frozenset.intersection(*(item.escapes for item in definitions)),
+        frozenset.intersection(*(item.script_escapes for item in definitions)),
+    )
+
+
 def _coverage(definitions: list[_Definition]) -> dict[str, Any]:
     """Evidence for one escaper: a character counts only if every definition handles it."""
-    handled = frozenset.intersection(*(item.escapes for item in definitions))
+    handled, scripts = _handled(definitions)
     return {
         "escapes": sorted(handled),
+        "script_escapes": sorted(scripts),
         "missing": sorted(set(ENTITY_FORMS) - handled),
         "definitions": [
-            {"defined_in": item.defined_in, "line": item.line, "escapes": sorted(item.escapes)}
+            {
+                "defined_in": item.defined_in,
+                "line": item.line,
+                "escapes": sorted(item.escapes),
+                "script_escapes": sorted(item.script_escapes),
+            }
             for item in definitions
         ],
     }
 
 
+def _handler_values(source: _Source, attribute: re.Match[str]) -> Iterator[tuple[int, str]]:
+    """Each value inside a single-quoted string of one handler: where it ends, and its code.
+
+    The constants in that code are blank. The handler is read through the literals and the
+    code that build it, to the quote that closes its attribute, and no further than
+    BODY_WINDOW characters.
+    """
+    content = source.content
+    escaped = attribute.group().endswith('\\"')
+    #: What ends the string or comment that is open in the script.
+    inside = ""
+    for kind, position, end in _segments(source, attribute.end()):
+        if kind == "code":
+            code = source.code[position:end]
+            if inside == "'" and CODE_NAME.search(code):
+                yield end, code
+            continue
+        while found := TEXT_MARK.search(content, position, end):
+            position = found.end()
+            if found["value"] or found["tag"]:
+                position, value = _placeholder(content, found, end)
+                if found["value"] and inside == "'":
+                    yield position, CONSTANT.sub("''", value)
+                continue
+            mark = found["comment"] or found["quote"] or ('"' if found["double"] else "'")
+            slashes = len(found["slashes"] or "")
+            if found["quote"] == '"':
+                if slashes == int(escaped):
+                    return
+            elif mark == "\\n":
+                # The line end that a literal writes. In a page these are two characters.
+                inside = "" if inside == "\n" and kind == "literal" else inside
+            # A backslash that reaches the script keeps the quote in its string.
+            elif not (slashes if kind == "text" else slashes // 2) % 2:
+                if inside:
+                    inside = "" if mark == inside else inside
+                elif mark not in ("*/", "\n"):
+                    inside = COMMENTS.get(mark, mark)
+
+
+def _placeholder(content: str, found: re.Match[str], end: int) -> tuple[int, str]:
+    """Where a placeholder or a tag ends, and what stands in it.
+
+    A placeholder that does not close holds all that follows, a tag nothing.
+    """
+    token, start = found.group(), found.end()
+    if token == "%s":
+        return start, token
+    if token == "${":
+        closing = min(_until(content, start), end)
+        return min(closing + 1, end), content[start:closing]
+    closing = content.find(CLOSERS[token], start, end)
+    if closing < 0:
+        closing = end if found["value"] else start
+        return closing, content[start:closing]
+    return closing + 2, content[start:closing]
+
+
+def _segments(source: _Source, start: int) -> Iterator[tuple[str, int, int]]:
+    """What builds the text from start on, in order: literals, and the code that joins them.
+
+    Text that no host language escapes comes as "text": that of a page, the value of an
+    attribute that is a literal itself, and all where the reading found no literal.
+    """
+    limit = min(len(source.content), start + BODY_WINDOW)
+    index = bisect_left(source.string_ends, start)
+    first, last = source.strings[index] if index < len(source.strings) else (limit, limit)
+    if first >= start or first in source.texts:
+        yield "text", start, limit if first > start else min(last, limit)
+        return
+    position = start
+    while True:
+        yield "literal", position, min(last, limit)
+        if last >= limit:
+            return
+        end, index = _code_end(source, last, index + 1, limit)
+        joined = index < len(source.strings) and end < limit and source.strings[index][0] == end
+        code = source.code[last:end]
+        while not JOIN.match(code) and (method := METHOD.match(code)):
+            code = code[_until(code, method.end()) + 1 :]
+        join = source.dialect == "lisp" or JOIN.match(code)
+        if not join and (not joined or CODE_NAME.search(code)):
+            return
+        if joined or join is True or (join and not join["comma"]):
+            yield "code", end - len(code), end
+        if not joined:
+            return
+        position, last = source.strings[index]
+
+
+def _code_end(source: _Source, start: int, index: int, limit: int) -> tuple[int, int]:
+    """Where the code from start ends, and the first literal from index on that is not in it.
+
+    It ends at a literal outside its brackets, or with its statement. A bracket that closes
+    around the literal before, as in `wrap("...") + id`, does not end it.
+    """
+    depth = 0
+    position = start
+    while True:
+        first, last = source.strings[index] if index < len(source.strings) else (limit, limit)
+        for mark in CODE_MARK.finditer(source.code, position, min(first, limit)):
+            char, at = mark.group(), mark.start()
+            if char in "([{":
+                if char == "(" and not depth and source.code.endswith(".concat", start, at):
+                    continue
+                if char == "{" and not depth and not source.code.endswith("$", start, at):
+                    return at, index
+                depth += 1
+            elif depth:
+                depth -= char in ")]}"
+            elif char == "\n":
+                if _line_ends_statement(source, at):
+                    return at, index
+            elif char not in ")]" or source.dialect == "lisp":
+                return at, index
+        if first >= limit:
+            return limit, index
+        if not depth and not SEPARATOR.match(source.code, last):
+            return first, index
+        position, index = last, index + 1
+
+
+def _line_ends_statement(source: _Source, position: int) -> bool:
+    """Whether the line end at position, outside every bracket, ends the statement."""
+    if source.dialect == "lisp":
+        return False
+    before = source.code[max(0, position - 200) : position].rstrip()
+    after = source.code[position : position + 200].lstrip()
+    return before[-1:] not in tuple(OPERATORS + "([{\\") and after[:1] not in tuple(
+        OPERATORS + ")]\"'`"
+    )
+
+
+def _parts(code: str, dialect: str) -> list[str]:
+    """The parts of an expression that can each be its result or be joined into it.
+
+    They are the terms of a sum and the results of a condition, not the condition itself.
+    What is given to any other call belongs to that call.
+    """
+    code = code.strip()
+    if dialect == "lisp":
+        return _lisp_parts(code)
+    if code.startswith("${"):
+        code = code[2:].removesuffix("}").strip()
+    while code.startswith("(") and _until(code, 1) == len(code) - 1:
+        code = code[1:-1].strip()
+    results: list[str] = []
+    branch: list[str] = []
+    operands: list[str] = []
+    start = depth = 0
+    for mark in PART_MARK.finditer(code):
+        token = mark.group()
+        if token in tuple("([{") or (depth and token == ".concat("):
+            depth += 1
+        elif depth:
+            depth -= token in tuple(")]}")
+        else:
+            operands.append(code[start : mark.start()])
+            start = mark.end()
+            if token in ENDS_GUARD:
+                operands = []
+            elif token in ENDS_ALTERNATIVE:
+                branch, operands = branch + operands, []
+            elif token in ENDS_CONDITION:
+                branch, operands = [], []
+            elif token in ENDS_BRANCH:
+                results, branch, operands = results + branch + operands, [], []
+    if not start and code[:1] == code[-1:] == "`":
+        while (start := code.find("${", start)) >= 0:
+            end = _until(code, start + 2)
+            results.append(code[start + 2 : end])
+            start = end
+        return results
+    return [*results, *branch, *operands, code[start:]]
+
+
+def _lisp_parts(code: str) -> list[str]:
+    """The same for the forms in a stretch of Lisp code."""
+    head = re.match(r"\(\s*([^\s()]+)", code)
+    joined = head is not None and _until(code, 1) == len(code) - 1
+    if head and joined and (head[1] in LISP_JOINS or head[1] == "if"):
+        code = code[head.end() : -1]
+    elif joined:
+        return [code]
+    forms: list[str] = []
+    start = depth = 0
+    for mark in re.finditer(r"[()]|[^\s()]+", code):
+        if not depth:
+            start = mark.start()
+        depth += {"(": 1, ")": -1}.get(mark.group(), 0)
+        if not depth:
+            forms.append(code[start : mark.end()])
+    return forms[1:] if head and joined and head[1] == "if" else forms
+
+
+def _unescaped(code: str, dialect: str, functions: list[str]) -> bool:
+    """Whether part of a value reaches its string without passing through an escaper."""
+    waiting = [(code.strip(), 0)]
+    while waiting:
+        code, level = waiting.pop()
+        parts = [part.strip() for part in _parts(code, dialect)] if level < PART_LEVELS else [code]
+        if parts != [code]:
+            waiting += [(part, level + 1) for part in parts]
+        elif CODE_NAME.search(code) and not any(
+            re.search(rf"\b{re.escape(name)}\b", code) for name in functions
+        ):
+            return True
+    return False
+
+
+class _Use(NamedTuple):
+    """One escaper named in a value, what it is applied to, and what its definitions handle."""
+
+    function: str
+    at: int
+    start: int
+    end: int
+    definitions: list[_Definition]
+    escapes: frozenset[str]
+    scripts: frozenset[str]
+
+
+def _chains(
+    source: _Source,
+    value: str,
+    functions: list[str],
+    definitions: dict[str, list[_Definition]],
+) -> list[tuple[list[_Use], list[str]]]:
+    """The escapers in a value, grouped by the outermost call.
+
+    Each group comes with the names in it that no declared source defines.
+    """
+    named: dict[int, tuple[int, str]] = {}
+    for function in functions:
+        for match in re.finditer(rf"\b{re.escape(function)}\b", value):
+            # `esc` and `view/esc` name one escaper, so they end at one place.
+            named.setdefault(match.end(), (match.start(), function))
+    chains: list[tuple[list[_Use], list[str]]] = []
+    reach = -1
+    for after, (start, function) in sorted(named.items()):
+        at = start
+        if source.dialect != "lisp" and re.search(r"(?<!\|)\|\s*$", value[:start]):
+            # A template filter is applied to everything before it.
+            start, end = 0, after
+        else:
+            opening = source.dialect != "lisp" and re.compile(r"\s*\(").match(value, after)
+            end = _until(value, opening.end() if opening else after)
+        if start >= reach:
+            chains.append(([], []))
+        reach = max(reach, end)
+        uses, unread = chains[-1]
+        everywhere = definitions.get(function)
+        if not everywhere:
+            unread.append(function)
+            continue
+        applicable = [item for item in everywhere if item.defined_in == source.name] or everywhere
+        uses.append(_Use(function, at, start, end, applicable, *_handled(applicable)))
+    return chains
+
+
+def _faults(uses: list[_Use], unread: bool) -> list[tuple[str, _Use, list[str]]]:
+    """Why one value can leave its string: the reason, the escaper and what it leaves.
+
+    The order of the replacements inside one escaper is not read, so one that writes a
+    character both ways is taken to write it correctly.
+    """
+    scripted = [use for use in uses if "'" in use.scripts]
+    entities = [use for use in uses if "'" in use.escapes and "'" not in use.scripts]
+    if not scripted:
+        if entities and not unread:
+            return [("entity", entities[0], [])]
+        return [("quote", use, []) for use in uses if "'" not in use.escapes]
+    if unread:
+        # What is not read may supply what is missing.
+        return []
+    full = [use for use in scripted if "\\" in use.scripts]
+    if not full:
+        return [("backslash", scripted[0], [])]
+    first = min(full, key=lambda use: use.end - use.start)
+    # An entity written before the script escape hides the quote from it.
+    hidden = [use for use in entities if first.start <= use.at < first.end]
+    if hidden:
+        return [("entity", hidden[0], [])]
+    left = [
+        name
+        for character, name in (("&", "ampersand"), ('"', "double quote"))
+        if not any(character in use.escapes | use.scripts for use in uses)
+    ]
+    return [("others", first, left)] if left else []
+
+
+def _mismatch(reason: str, use: _Use, left: list[str], where: str) -> tuple[str, str]:
+    """The title and summary of one escaper that does not fit a script string."""
+    function = use.function
+    defined = next(
+        (item for item in use.definitions if "'" not in item.escapes), use.definitions[0]
+    )
+    origin = f"(defined at {defined.defined_in}:{defined.line})"
+    placed = (
+        f"At {where} its output is placed inside a single-quoted JavaScript string in an "
+        "event-handler attribute."
+    )
+    if reason == "quote":
+        # A recorded finding is recognised by this summary, so it must not change.
+        return (
+            (
+                f"`{function}` does not escape the single quote but is used inside a JavaScript "
+                "string literal"
+            ),
+            (
+                f"`{function}` escapes {', '.join(sorted(use.escapes))} and not the single "
+                f"quote {origin}. {placed} The HTML parser decodes the "
+                "attribute before JavaScript parses it, so a single quote in the value "
+                "terminates the string literal and everything after it becomes code. "
+                "Escaping the double quote prevents breaking out of the attribute; it "
+                "does not prevent breaking out of the string."
+            ),
+        )
+    if reason == "entity":
+        return (
+            (
+                f"`{function}` writes the single quote as an HTML entity, which does not "
+                "protect a JavaScript string in an event handler"
+            ),
+            (
+                f"`{function}` writes the single quote as an HTML entity {origin}. {placed} The "
+                "browser decodes the attribute before the script runs, so the entity turns back "
+                "into a quote: a quote in an attacker's value ends the string and the rest runs "
+                "as code."
+            ),
+        )
+    if reason == "backslash":
+        return (
+            (
+                f"`{function}` escapes the single quote but not the backslash, so a value can "
+                "still "
+                "end a JavaScript string"
+            ),
+            (
+                f"`{function}` writes a JavaScript escape for the single quote and none for the "
+                f"backslash {origin}. {placed} A backslash in an attacker's value, put before a "
+                "quote, cancels the escape of that quote: the string ends and the rest runs as "
+                "code."
+            ),
+        )
+    effects = {
+        "ampersand": (
+            "The browser decodes entities before the script runs, so `&#39;` typed by an "
+            "attacker becomes a quote that ends the string, and the rest runs as code."
+        ),
+        "double quote": (
+            "A double quote in an attacker's value ends the attribute, and the rest is read as "
+            "markup, which can add a handler of its own."
+        ),
+    }
+    which = " or ".join(f"the {name}" for name in left)
+    return (
+        (
+            f"`{function}` does not escape {which} for a value inside a JavaScript string in an "
+            "event handler"
+        ),
+        (
+            f"`{function}` keeps the single quote in the string but nothing around this value "
+            f"escapes {which} {origin}. {placed} " + " ".join(effects[name] for name in left)
+        ),
+    )
+
+
 def _js_string_contexts(
-    name: str,
-    content: str,
-    escape_functions: list[str],
+    source: _Source,
+    functions: list[str],
     definitions: dict[str, list[_Definition]],
 ) -> tuple[list[dict[str, Any]], list[str]]:
-    """Find interpolations that land inside a JavaScript string in an event attribute.
+    """Find values that land inside a JavaScript string in an event attribute.
 
     Also returns each use there of an escaper that no declared source defines.
     """
+    name, content = source.name, source.content
     issues: list[dict[str, Any]] = []
     unread: list[str] = []
     for attribute in EVENT_ATTRIBUTE.finditer(content):
-        window = content[attribute.end() : attribute.end() + ATTRIBUTE_WINDOW]
-        quote = window.find("'")
-        if quote < 0:
-            continue
-        literal = window[quote + 1 : quote + 1 + STRING_WINDOW]
-        closing = literal.find("'")
-        inner = literal[:closing] if closing >= 0 else literal
-        if not INTERPOLATION.search(inner):
-            continue
-        used = [f for f in escape_functions if re.search(rf"\b{re.escape(f)}\b", inner)]
-        line = content.count("\n", 0, attribute.start()) + 1
-        excerpt = content[
-            max(0, attribute.start() - 80) : attribute.end() + quote + len(inner) + 20
-        ].strip()
-        if not used:
-            issues.append(
-                {
-                    "file": name,
-                    "line": line,
-                    "rule": "markup.unescaped_js_string",
-                    "severity": "HIGH",
-                    "title": f"Unescaped interpolation inside a JavaScript string in {name}",
-                    "summary": (
-                        "A value is interpolated into a single-quoted JavaScript string inside "
-                        "an event-handler attribute without passing through any escape "
-                        "function. A single quote in that value ends the string and the "
-                        "remainder is parsed as code."
-                    ),
-                    "evidence": excerpt,
-                    "pattern": attribute.group(0),
-                    "remediation": (
-                        "Stop building handlers as markup. Attach the listener in code and pass "
-                        "the value as data, or JSON-encode and escape it for both the "
-                        "JavaScript and HTML-attribute contexts."
-                    ),
-                }
-            )
-            continue
-        seen: set[str] = set()
-        for function in used:
-            # `esc` and `view/esc` name one escaper, so it is judged and reported once.
-            last = re.split(r"[/.]", function)[-1]
-            if last in seen:
-                continue
-            seen.add(last)
-            everywhere = definitions.get(function)
-            if not everywhere:
-                unread.append(f"`{function}` at {name}:{line}")
-                continue
-            applicable = [item for item in everywhere if item.defined_in == name] or everywhere
-            handled = frozenset.intersection(*(item.escapes for item in applicable))
-            if "'" in handled:
-                continue
-            weak = next(item for item in applicable if "'" not in item.escapes)
-            escaped = ", ".join(sorted(handled))
-            issues.append(
-                {
-                    "file": name,
-                    "line": line,
-                    "rule": "markup.escaper_context_mismatch",
-                    "severity": "HIGH",
-                    "title": (
-                        f"`{function}` does not escape the single quote but is used inside a "
-                        "JavaScript string literal"
-                    ),
-                    "summary": (
-                        f"`{function}` escapes {escaped} and not the single "
-                        f"quote (defined at {weak.defined_in}:{weak.line}). At "
-                        f"{name}:{line} its output is placed inside a single-quoted JavaScript "
-                        "string in an event-handler attribute. The HTML parser decodes the "
-                        "attribute before JavaScript parses it, so a single quote in the value "
-                        "terminates the string literal and everything after it becomes code. "
-                        "Escaping the double quote prevents breaking out of the attribute; it "
-                        "does not prevent breaking out of the string."
-                    ),
-                    "evidence": excerpt,
-                    "pattern": attribute.group(0),
-                    "remediation": (
-                        "Escape the single quote in the escape function, or stop embedding "
-                        "values in handler attributes and bind the listener in code instead. "
-                        "Escaping for HTML text is not sufficient for a JavaScript context."
-                    ),
-                }
-            )
+        line = bisect_left(source.newlines, attribute.start()) + 1
+        seen: set[tuple[str, str]] = set()
+        for end, value in _handler_values(source, attribute):
+            issue: dict[str, Any] = {
+                "file": name,
+                "line": line,
+                "severity": "HIGH",
+                "evidence": content[max(0, attribute.start() - 80) : end + 20].strip(),
+                "pattern": attribute.group(0),
+            }
+            chains = _chains(source, value, functions, definitions)
+            if ("", "unescaped") not in seen and _unescaped(value, source.dialect, functions):
+                seen.add(("", "unescaped"))
+                issues.append(
+                    issue
+                    | {
+                        "rule": "markup.unescaped_js_string",
+                        "title": f"Unescaped interpolation inside a JavaScript string in {name}",
+                        "summary": (
+                            "A value is interpolated into a single-quoted JavaScript string inside "
+                            "an event-handler attribute without passing through any escape "
+                            "function. A single quote in that value ends the string and the "
+                            "remainder is parsed as code."
+                        ),
+                        "remediation": (
+                            "Stop building handlers as markup. Attach the listener in code and "
+                            "pass the value as data, or JSON-encode and escape it for both the "
+                            "JavaScript and HTML-attribute contexts."
+                        ),
+                    }
+                )
+            for uses, missing in chains:
+                unread.extend(f"`{function}` at {name}:{line}" for function in missing)
+                for reason, use, left in _faults(uses, bool(missing)):
+                    last = re.split(r"[/.]", use.function)[-1]
+                    if (last, reason) in seen:
+                        continue
+                    seen.add((last, reason))
+                    title, summary = _mismatch(reason, use, left, f"{name}:{line}")
+                    issues.append(
+                        issue
+                        | {
+                            "rule": "markup.escaper_context_mismatch",
+                            "title": title,
+                            "summary": summary,
+                            "remediation": (
+                                "Move the value to a `data-` attribute, escaped for HTML, and "
+                                "read it in the handler with `this.dataset`. If it has to stay in "
+                                "the script string, escape the backslash and the quote for "
+                                "JavaScript first and then the result for the HTML attribute."
+                            ),
+                        }
+                    )
     return issues, list(dict.fromkeys(unread))
 
 

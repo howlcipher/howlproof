@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+Stop accepting an HTML entity as protection inside a JavaScript string.
+`markup.escaping`, now version 4, reports an escaper that writes the single quote as
+`&#39;` when its output stands in a string of an inline event handler, since the
+browser decodes the entity before the script runs. JavaScript escapes count instead,
+and the backslash, the ampersand and the double quote are checked with them. Every
+value of a handler is judged, not only the first string, and text after the handler
+no longer counts as part of it. Pages are read as text with their scripts as code, and
+handlers in single-quoted strings are followed too. An evaluation of an artifact that
+relied on `&#39;` in a handler, or left a later value unescaped, now fails. The recorded
+HowlBoard fixes do neither and still replay as `STILL_FIXED`.
+
+Never attack a server the evaluation did not start. The port was checked only before
+the service started, so two evaluations at once could judge each other's server, and a
+replay reported a defective revision as `STILL_FIXED`. The owner of the port is now
+read once the service answers, before it is seeded or tested, and a listener of
+another process ends the live checks. `service.restart` and `reliability.corrupt_store`
+are `UNAVAILABLE` when a restart loses the port, where they used to judge the other
+server. A service that detaches from its start command is stopped with it, and a
+service that does not come back after a restart is reported instead of ending the check
+with an error.
+
+End an interrupted run at once. A signal that arrived just as Python took the lock for
+waiting on a child left that lock taken, so the cleanup ran into its two limits of ten
+seconds and then failed. Whether the child has ended is now also asked of the system.
+
 Stop reading a tool's missing answer as a clean one. `sast.bandit`, `deps.audit`,
 `go.fmt` and `cli.destructive`, now version 2, are `UNAVAILABLE` when their tool
 gave no readable report or left input out. Before, that counted as clean, and above
