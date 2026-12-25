@@ -715,11 +715,25 @@ It checks the two Markdown handoffs separately.
   nothing. A character can also count that the escaper never replaces: any use of
   a name counts, not only a call, a map counts in full when later statements fill it
   or a local helper function holds it, and `new RegExp` is not examined.
-- A `VERIFIED` from `markup.escaping` does not cover three things. HTML built from
-  single-quoted strings, Python f-strings or `str.format` is not analysed. And
-  `&#39;` is accepted inside an inline handler, although a browser turns it back
-  into a quote before the script runs. Reading the value from a `data-` attribute
-  avoids that.
+- An HTML entity does not count inside a string of an inline event handler, because
+  the browser turns it back into a quote before the script runs. A value is safe
+  there when an escaper writes the single quote and the backslash as JavaScript
+  escapes (`\'`, `\x27` or `\u0027`, and `\\`, `\x5c` or `\u005c`), nothing turned the
+  quote into an entity before that, and the ampersand and the double quote are
+  escaped as entities or with `\x` or `\u`. Each value is judged, also each term of a
+  sum and each result of a condition, and needs an escaper even if it can only be a
+  number. A `data-` attribute that the handler reads with `this.dataset` avoids all
+  of this.
+- A page (`.html`, `.vue`, `.svelte` and common template formats, or any file that
+  starts like one) is read as text, and only its scripts as code.
+- A `VERIFIED` from `markup.escaping` does not cover values that a Python f-string or
+  `str.format` puts in. In inline handlers it does not cover an attribute in single
+  quotes, a value outside a single-quoted string, anything after the first 2,000
+  characters, a handler that several statements put together, an unescaped value in
+  a list or in the arguments of a call that also holds an escaped one, or the order
+  of the replacements inside one escaper. Two correct forms are reported anyway:
+  `%s` with an escaped operand, and a replacement callback that adds the backslash
+  through another named function.
 - `view/esc` and `utils.esc` are looked up as `esc`. Definitions in the file of
   the use come first, otherwise all in the declared sources, and each of them must
   handle the character. Only `function`, `const`, `let`, `var`, `def` and `defun`
@@ -734,6 +748,13 @@ It checks the two Markdown handoffs separately.
   `SIMULATED`. The artifact's reaction to it is a real observation.
 - Rendered checks need Playwright and Chromium. Without them the result is
   `UNAVAILABLE`, which means the site has not been shown to work at any width.
+- Live checks talk to the artifact's service on a fixed port. Once it answers, and
+  before anything else is sent, HowlProof reads from `/proc` whether a process it
+  started owns that port, and leaves a server of anyone else alone. If the owner
+  cannot be read, as with a container that another user runs, the start command must
+  still be running half a second later. A service that detaches is still known by a
+  token in its environment, and stopped at the end; if it clears that as well, it is
+  refused. The owner is checked at every start, not before every request.
 - HowlProof evaluates artifacts on the machine it runs on. It is not a hosted
   service and has no scheduler.
 - CLI tests run in subprocesses, so ordinary in-process coverage does not capture
