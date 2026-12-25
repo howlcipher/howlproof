@@ -23,6 +23,10 @@ server. A service that detaches from its start command is stopped with it, and a
 service that does not come back after a restart is reported instead of ending the check
 with an error.
 
+End an interrupted run at once. A signal that arrived just as Python took the lock for
+waiting on a child left that lock taken, so the cleanup ran into its two limits of ten
+seconds and then failed. Whether the child has ended is now also asked of the system.
+
 Stop reading a tool's missing answer as a clean one. `sast.bandit`, `deps.audit`,
 `go.fmt` and `cli.destructive`, now version 2, are `UNAVAILABLE` when their tool
 gave no readable report or left input out. Before, that counted as clean, and above

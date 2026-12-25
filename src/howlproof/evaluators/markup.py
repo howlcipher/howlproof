@@ -79,7 +79,8 @@ STRING_WINDOW = 300
 #: Pages: text, except for their scripts. A file that starts like one is one, whatever its name.
 PAGE_SUFFIXES = (
     *(".html", ".htm", ".xhtml", ".xml", ".svg", ".vue", ".svelte"),
-    *(".j2", ".jinja", ".hbs", ".mustache", ".njk", ".twig", ".liquid", ".gohtml", ".tmpl", ".ejs"),
+    *(".j2", ".jinja", ".hbs", ".mustache", ".njk", ".twig", ".liquid", ".gohtml", ".tmpl"),
+    *(".ejs", ".erb"),
 )
 PAGE_START = re.compile(r"\s*(?:<(?!\?(?:php|=))|\{[{%])")
 SCRIPT_BLOCK = re.compile(r"<script\b([^>]{0,500})>(.*?)(?=</script|\Z)", re.IGNORECASE | re.DOTALL)
@@ -88,8 +89,16 @@ TEXT_TYPE = re.compile(
     r"""\btype\s*=\s*["']?(?!module|(?:text|application)/(?:java|ecma|type)script|text/babel)\w""",
     re.IGNORECASE,
 )
-#: What matters in the text of a handler: placeholders and quotes.
-TEXT_MARK = re.compile(r"""\$\{|\{\{|%s|(?<!\\)(?P<slashes>\\*)(?P<quote>["'])""")
+#: What matters in the text of a handler: placeholders, tags that print nothing, comments, and
+#: quotes, which the browser also reads where they are written as entities.
+TEXT_MARK = re.compile(
+    r"""(?P<value>\$\{|\{\{|<%[=-]|%s)|(?P<tag>\{[%#]|<%)|(?P<comment>/[/*]|\*/|\n|(?<!\\)\\n)"""
+    r"""|(?<!\\)(?P<slashes>\\*)(?:(?P<quote>["'`])|&(?i:(?P<double>quot|#0*34|#x0*22)"""
+    r"""|apos|#0*39|#x0*27);)"""
+)
+CLOSERS = {"{{": "}}", "{%": "%}", "{#": "#}", "<%": "%>", "<%=": "%>", "<%-": "%>"}
+#: How each comment in a script ends.
+COMMENTS = {"/*": "*/", "//": "\n"}
 #: What joins the literal before it to more text. A comma does so only in a list of literals.
 JOIN = re.compile(r"""["'`)\]\s]*(?:\+|(?P<comma>,)|\.concat\()|\$\{""")
 #: A method called on the literal before it, and the one that makes that literal a separator.
@@ -107,9 +116,9 @@ CODE_NAME = re.compile(
 #: A quoted constant, for text that was not read as code.
 CONSTANT = re.compile(r"""'[^'\n]*'|"[^"\n]*"|`[^`$]*`""")
 #: What separates the parts of an expression, and what becomes of the parts before it: the
-#: terms of a sum all reach the result, a condition does not.
+#: terms of a sum all reach the result, a condition does not. Templates join with `~`.
 PART_MARK = re.compile(
-    r"[()\[\]{}]|\?\?|\?(?!\.)|\|\||&&|[+,:]|(?<![\w$.])(?:if|else|or|and)(?![\w$])"
+    r"\.concat\(|[()\[\]{}]|\?\?|\?(?!\.)|\|\||&&|[+,:~]|(?<![\w$.])(?:if|else|or|and)(?![\w$])"
 )
 ENDS_BRANCH = (",", ":", "if")
 ENDS_CONDITION = ("?", "else")
@@ -491,6 +500,10 @@ def _lex_code(name: str, content: str, dialect: str) -> _Source:
             end = size if end < 0 else end
             blank(index, end)
             index = end
+        elif dialect == "python" and content.startswith("\\\n", index):
+            # The statement goes on in the next line, so to the code this is one line.
+            code[index : index + 2] = "  "
+            index += 2
         elif dialect == "c" and content.startswith("/*", index):
             end = content.find("*/", index + 2)
             end = size if end < 0 else end + 2
@@ -1085,30 +1098,53 @@ def _handler_values(source: _Source, attribute: re.Match[str]) -> Iterator[tuple
     """
     content = source.content
     escaped = attribute.group().endswith('\\"')
-    quoted = False
+    #: What ends the string or comment that is open in the script.
+    inside = ""
     for kind, position, end in _segments(source, attribute.end()):
         if kind == "code":
             code = source.code[position:end]
-            if quoted and CODE_NAME.search(code):
+            if inside == "'" and CODE_NAME.search(code):
                 yield end, code
             continue
         while found := TEXT_MARK.search(content, position, end):
             position = found.end()
+            if found["value"] or found["tag"]:
+                position, value = _placeholder(content, found, end)
+                if found["value"] and inside == "'":
+                    yield position, CONSTANT.sub("''", value)
+                continue
+            mark = found["comment"] or found["quote"] or ('"' if found["double"] else "'")
             slashes = len(found["slashes"] or "")
-            if found["quote"] == "'":
-                # A backslash that reaches the script keeps the quote in its string.
-                quoted ^= not (slashes if kind == "text" else slashes // 2) % 2
-            elif found["quote"]:
+            if found["quote"] == '"':
                 if slashes == int(escaped):
                     return
-            else:
-                if found.group() == "${":
-                    position = min(_until(content, position) + 1, end)
-                elif found.group() == "{{":
-                    closing = content.find("}}", position, end)
-                    position = end if closing < 0 else closing + 2
-                if quoted:
-                    yield position, CONSTANT.sub("''", content[found.start() : position])
+            elif mark == "\\n":
+                # The line end that a literal writes. In a page these are two characters.
+                inside = "" if inside == "\n" and kind == "literal" else inside
+            # A backslash that reaches the script keeps the quote in its string.
+            elif not (slashes if kind == "text" else slashes // 2) % 2:
+                if inside:
+                    inside = "" if mark == inside else inside
+                elif mark not in ("*/", "\n"):
+                    inside = COMMENTS.get(mark, mark)
+
+
+def _placeholder(content: str, found: re.Match[str], end: int) -> tuple[int, str]:
+    """Where a placeholder or a tag ends, and what stands in it.
+
+    A placeholder that does not close holds all that follows, a tag nothing.
+    """
+    token, start = found.group(), found.end()
+    if token == "%s":
+        return start, token
+    if token == "${":
+        closing = min(_until(content, start), end)
+        return min(closing + 1, end), content[start:closing]
+    closing = content.find(CLOSERS[token], start, end)
+    if closing < 0:
+        closing = end if found["value"] else start
+        return closing, content[start:closing]
+    return closing + 2, content[start:closing]
 
 
 def _segments(source: _Source, start: int) -> Iterator[tuple[str, int, int]]:
@@ -1195,8 +1231,8 @@ def _parts(code: str, dialect: str) -> list[str]:
     code = code.strip()
     if dialect == "lisp":
         return _lisp_parts(code)
-    if code.startswith(("${", "{{")):
-        code = code[2:].removesuffix("}" if code[0] == "$" else "}}").strip()
+    if code.startswith("${"):
+        code = code[2:].removesuffix("}").strip()
     while code.startswith("(") and _until(code, 1) == len(code) - 1:
         code = code[1:-1].strip()
     results: list[str] = []
@@ -1205,7 +1241,7 @@ def _parts(code: str, dialect: str) -> list[str]:
     start = depth = 0
     for mark in PART_MARK.finditer(code):
         token = mark.group()
-        if token in tuple("([{"):
+        if token in tuple("([{") or (depth and token == ".concat("):
             depth += 1
         elif depth:
             depth -= token in tuple(")]}")

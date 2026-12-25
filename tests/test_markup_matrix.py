@@ -37,6 +37,19 @@ CODE = {
         "a.js",
         'h = [\n  "<a onclick=\\"pick(\'",\n  @,\n  "\')\\">"\n].join("");\n',
     ),
+    "concat-chain": (
+        "a.js",
+        'h = "<a onclick=\\"pick(\'".concat(both(kind)).concat(@, "\')\\">x</a>");\n',
+    ),
+    "concat-chain-in-code": (
+        "a.js",
+        'h = "<a onclick=\\"pick(\'" + both(kind).concat(@) + "\')\\">x</a>";\n',
+    ),
+    "python": ("a.py", 'h = "<a onclick=\\"pick(\'" + @ + "\')\\">x</a>"\n'),
+    "python-continued": (
+        "a.py",
+        'h = "<a onclick=\\"pick(\'" \\\n    + @ \\\n    + "\')\\">x</a>"\n',
+    ),
     "typed": ("a.ts", 'const h: string = "<a onclick=\\"pick(\'" + @ + "\')\\">x</a>";\n'),
     "go": ("a.go", 'h := "<a onclick=\\"pick(\'" + @ + "\')\\">x</a>"\n'),
     "go-raw": ("a.go", "h := `<a onclick=\"pick('` + @ + `')\">x</a>`\n"),
@@ -63,6 +76,32 @@ TEXT = {
     "go-page": ("a.gohtml", "<p>it's <a onclick=\"pick('{{ @ }}')\">Bob's</a>\n"),
     "go-define": ("a.tmpl", '{{ define "x" }}<p>it\'s <a onclick="pick(\'{{ @ }}\')">x</a>\n'),
     "unquoted-link": ("a.ejs", "<a href=//x.io onclick=\"pick('{{ @ }}')\">x</a>\n"),
+    "ejs": ("a.ejs", "<p>it's <a onclick=\"pick('<%= @ %>')\">Bob's</a>\n"),
+    "ejs-raw": ("a.ejs", "<p>it's <a onclick=\"pick('<%- @ %>')\">Bob's</a>\n"),
+    "ejs-in-code": ("a.js", 't = _.template("<a onclick=\\"pick(\'<%= @ %>\')\\">x</a>");\n'),
+    "after-a-tag": (
+        "a.html",
+        '<a onclick="pick(\'{% if a == "b" %}x{% endif %}{{ @ }}\')">x</a>\n',
+    ),
+    "after-a-tag-with-an-apostrophe": (
+        "a.html",
+        "<a onclick=\"{# don't #}{% if a == 'b' %}pick('{{ @ }}'){% endif %}\">x</a>\n",
+    ),
+    "after-an-ejs-tag": (
+        "a.ejs",
+        '<a onclick="pick(\'<% if (a == "b") { %>x<% } %><%= @ %>\')">x</a>\n',
+    ),
+    "quotes-as-entities": ("a.html", '<a onclick="pick(&#39;{{ @ }}&#39;)">x</a>\n'),
+    "after-a-double-quoted-string": (
+        "a.html",
+        "<a onclick=\"alert(&quot;Don't&quot;); pick('{{ @ }}')\">x</a>\n",
+    ),
+    "after-a-comment": ("a.html", "<a onclick=\"/* don't */ pick('{{ @ }}')\">x</a>\n"),
+    "after-a-line-comment": (
+        "a.html",
+        "<a onclick=\"\n  // don't\n  pick('{{ @ }}')\n\">x</a>\n",
+    ),
+    "after-an-address": ("a.html", "<a onclick=\"go('http://x.io'); pick('{{ @ }}')\">x</a>\n"),
     "after-a-script": (
         "a.html",
         "<script>const x = 'a';</script><p>it's <a onclick=\"pick('{{ @ }}')\">x</a>\n",
@@ -126,6 +165,23 @@ def test_an_unsafe_value_is_found_in_the_text_of_a_page(place, value):
     assert _found(name, source.replace("@", value))
 
 
+@pytest.mark.parametrize(
+    ("value", "found"),
+    [
+        ("open ? both(id) : id", True),
+        ("(open ? both(kind).concat(id) : '')", True),
+        ("`${both(kind)}-${id}`", True),
+        ("open ? both(id) : 'none'", False),
+        ("`${both(kind)}-${both(id)}`", False),
+    ],
+)
+@pytest.mark.parametrize("marks", ["{{ @ }}", "<%= @ %>", "<%- @ %>", "${@}"])
+def test_an_expression_in_a_placeholder_is_taken_apart(marks, value, found):
+    source = f"<a onclick=\"pick('{marks.replace('@', value)}')\">x</a>\n"
+
+    assert bool(_found("a.html", source)) is found
+
+
 @pytest.mark.parametrize("value", SAFE)
 @pytest.mark.parametrize("place", TEXT)
 def test_a_safe_value_is_not_reported_in_the_text_of_a_page(place, value):
@@ -145,6 +201,37 @@ def test_a_safe_value_is_not_reported_in_the_text_of_a_page(place, value):
 )
 def test_a_line_break_inside_an_expression_does_not_end_it(source):
     assert _found("a.js", source)
+
+
+@pytest.mark.parametrize(
+    ("value", "found"),
+    [
+        ("both(kind) ~ id", True),
+        ("id ~ both(kind)", True),
+        ("both(kind) ~ '-' ~ both(id)", False),
+    ],
+)
+def test_the_terms_that_a_template_joins_are_judged_one_by_one(value, found):
+    source = f"<a onclick=\"pick('{{{{ {value} }}}}')\">x</a>\n"
+
+    assert bool(_found("a.j2", source)) is found
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        ("a.js", "h = `<a onclick=\"f('a') /* don't */; g(${n})\">x</a>`;\n"),
+        ("a.js", "h = `<a onclick=\"\nf('a'); // don't\ng(${n})\">x</a>`;\n"),
+        ("a.js", 'h = "<a onclick=\\"f(\'a\'); // don\'t\\ng(" + n + ")\\">x</a>";\n'),
+        ("a.html", '<a onclick="alert(&quot;Don\'t&quot;); g({{ n }})">x</a>\n'),
+        ("a.html", '<a onclick="f(`it\'s`); g({{ n }})">x</a>\n'),
+        ("a.html", "<a onclick=\"f('a', {% url 'b' %}, {{ n }})\">x</a>\n"),
+        ("a.html", "<a onclick=\"f('a{# don't #}'); g({{ n }})\">x</a>\n"),
+    ],
+    ids=["comment", "line-comment", "joined", "double-quoted", "backquoted", "tag", "tag-comment"],
+)
+def test_an_apostrophe_that_is_no_quote_opens_no_string(source):
+    assert _found(*source) == []
 
 
 @pytest.mark.parametrize(

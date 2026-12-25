@@ -725,15 +725,18 @@ It checks the two Markdown handoffs separately.
   number. A `data-` attribute that the handler reads with `this.dataset` avoids all
   of this.
 - A page (`.html`, `.vue`, `.svelte` and common template formats, or any file that
-  starts like one) is read as text, and only its scripts as code.
+  starts like one) is read as text, and only its scripts as code. The placeholders
+  read in text are `${ }`, `{{ }}`, `<%= %>`, `<%- %>` and `%s`. Those of PHP and the
+  single braces of Svelte are not seen, nor are strings joined with PHP's `.`.
 - A `VERIFIED` from `markup.escaping` does not cover values that a Python f-string or
   `str.format` puts in. In inline handlers it does not cover an attribute in single
   quotes, a value outside a single-quoted string, anything after the first 2,000
   characters, a handler that several statements put together, an unescaped value in
   a list or in the arguments of a call that also holds an escaped one, or the order
-  of the replacements inside one escaper. Two correct forms are reported anyway:
-  `%s` with an escaped operand, and a replacement callback that adds the backslash
-  through another named function.
+  of the replacements inside one escaper. Some correct forms are reported anyway:
+  `%s` with an escaped operand, a replacement callback that adds the backslash
+  through another named function, and a handler with a regular expression that holds
+  a quote.
 - `view/esc` and `utils.esc` are looked up as `esc`. Definitions in the file of
   the use come first, otherwise all in the declared sources, and each of them must
   handle the character. Only `function`, `const`, `let`, `var`, `def` and `defun`
