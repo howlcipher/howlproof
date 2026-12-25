@@ -715,6 +715,11 @@ It checks the two Markdown handoffs separately.
   nothing. A character can also count that the escaper never replaces: any use of
   a name counts, not only a call, a map counts in full when later statements fill it
   or a local helper function holds it, and `new RegExp` is not examined.
+- A `VERIFIED` from `markup.escaping` does not cover three things. HTML built from
+  single-quoted strings, Python f-strings or `str.format` is not analysed. And
+  `&#39;` is accepted inside an inline handler, although a browser turns it back
+  into a quote before the script runs. Reading the value from a `data-` attribute
+  avoids that.
 - `view/esc` and `utils.esc` are looked up as `esc`. Definitions in the file of
   the use come first, otherwise all in the declared sources, and each of them must
   handle the character. Only `function`, `const`, `let`, `var`, `def` and `defun`
