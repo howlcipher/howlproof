@@ -373,7 +373,7 @@ howlproof replay-fixed \
   copy, or when the evaluation reports that it saw a Git work tree. The same
   applies to a build output that the contract adds with `include_ignored`, when
   Git does not hold it at that revision, and to a file in a directory that
-  HowlProof skips (such as `node_modules`) unless the contract adds it.
+  HowlProof skips (such as `node_modules`), even when `include_ignored` names it.
 - Without `--config` the contract recorded in the historical bundle is used. If
   that contains a redacted value, the item is `INCONCLUSIVE` and nothing is
   replayed or evaluated for it; pass the contract with `--config`. A seed header
@@ -495,10 +495,16 @@ In a Git work tree the target's files are those Git tracks or would add, so
 ignored files are left out unless `include_ignored` names them. When Git reports
 the target directory itself as ignored by an enclosing repository, every file in
 it is read as for a plain directory and no commit is recorded. In both cases the
-directories that HowlProof skips (such as `node_modules`) stay out unless
-`include_ignored` names them. A target in which no file is found is refused with
-exit `2` by `evaluate`, `reproduce` and `verify-fix`, because every check on it
-would pass vacuously.
+directories that HowlProof skips (such as `node_modules`) stay out even when
+`include_ignored` names them. An `include_ignored` entry must be a non-blank relative
+path with no NUL byte, no `..` traversal and no symlink component (even to a target
+inside the artifact); blank, NUL, absolute and `..` entries are refused when the
+configuration loads (as well as during target preparation), while symlinks are
+refused when the target is prepared. Symlinks inside a named directory are neither
+followed nor copied, and the target file cap covers named outputs as well as
+discovered files. A target in which no file is found is refused with exit `2` by
+`evaluate`, `reproduce` and `verify-fix`, because every check on it would pass
+vacuously.
 
 ## Profiles
 

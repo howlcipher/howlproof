@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Keep `include_ignored` inside the same bounds as the rest of target discovery.
+Directories that HowlProof skips (`.git`, `.venv`, `node_modules`, `__pycache__`,
+`.mypy_cache`) are no longer traversed or included even when `include_ignored`
+names them, and `replay-fixed` reports findings in those directories as
+`INCONCLUSIVE` rather than exempting contracts that list them. Blank, NUL-byte,
+absolute, and `..` entries are refused during configuration validation (and with
+a target error if target preparation is called directly), while any symlink
+component along an `include_ignored` path is refused with a target error during
+target preparation; symlinks inside a named directory are neither followed nor
+included. The `MAX_FILES` cap now stops expansion early and applies to the
+combined discovered and ignored file set before the workspace is created; a
+target error during the post-evaluation re-listing now raises `TargetMutatedError`
+instead of being ignored. Compatibility note: contracts that name a skipped
+directory no longer see files inside it, blank or NUL-byte `include_ignored`
+entries that previously loaded now fail configuration validation, and symlinked
+`include_ignored` entries are now refused even when they point inside the target.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the

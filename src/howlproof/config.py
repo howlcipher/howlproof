@@ -382,6 +382,10 @@ class ProofConfig(StrictModel):
     def ignored_paths_stay_inside(cls, value: list[str]) -> list[str]:
         """Build outputs a target ignores but an evaluation needs, named explicitly."""
         for entry in value:
+            if not entry or not entry.strip():
+                raise ValueError(f"include_ignored entry must not be empty: {entry!r}")
+            if "\x00" in entry:
+                raise ValueError(f"include_ignored entry must not contain a NUL byte: {entry!r}")
             path = Path(entry)
             if path.is_absolute() or ".." in path.parts:
                 raise ValueError("include_ignored entries must be relative paths inside the target")
