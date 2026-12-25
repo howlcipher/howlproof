@@ -46,6 +46,18 @@ def _evaluate(
     return check, result["findings"]
 
 
+#: What a handler shows about the escaper: whether it was read as handling the quote.
+_ENTITY = "writes the single quote as an HTML entity"
+_MISSING = "does not escape the single quote"
+
+
+def _assert_quote(check: dict[str, Any], findings: list[dict[str, Any]], reading: str) -> None:
+    """One finding, whose title says how the escaper was read."""
+    assert check["status"] == "FAILED"
+    assert [row["rule"] for row in findings] == ["markup.escaper_context_mismatch"]
+    assert reading in findings[0]["title"]
+
+
 @pytest.mark.parametrize(
     ("name", "source"),
     [
@@ -147,8 +159,7 @@ def _evaluate(
 def test_text_outside_the_escaper_strings_does_not_escape(tmp_path, capsys, name, source):
     check, findings = _evaluate(tmp_path, capsys, {name: source})
 
-    assert check["status"] == "FAILED"
-    assert [row["rule"] for row in findings] == ["markup.escaper_context_mismatch"]
+    _assert_quote(check, findings, _MISSING)
 
 
 @pytest.mark.parametrize(
@@ -223,7 +234,7 @@ def test_text_outside_the_escaper_strings_does_not_escape(tmp_path, capsys, name
 def test_entities_in_the_escaper_and_its_constants_count(tmp_path, capsys, name, source):
     check, findings = _evaluate(tmp_path, capsys, {name: source})
 
-    assert (check["status"], findings) == ("VERIFIED", [])
+    _assert_quote(check, findings, _ENTITY)
 
 
 @pytest.mark.parametrize("functions", ["[view/esc]", "[esc, view/esc]"])
@@ -243,18 +254,18 @@ def test_qualified_escaper_is_looked_up_by_its_last_part(tmp_path, capsys, funct
 @pytest.mark.parametrize(
     ("files", "expected"),
     [
-        ({"view.js": _JS_CALL, "lib_a.js": _STRONG, "lib_b.js": _WEAK}, "FAILED"),
-        ({"view.js": _JS_CALL, "lib_a.js": _STRONG, "lib_b.js": _STRONG}, "VERIFIED"),
-        ({"view.js": _STRONG + _JS_CALL, "lib.js": _WEAK}, "VERIFIED"),
-        ({"view.js": _WEAK + _JS_CALL, "lib.js": _STRONG}, "FAILED"),
-        ({"view.js": _STRONG + _WEAK + _JS_CALL}, "FAILED"),
+        ({"view.js": _JS_CALL, "lib_a.js": _STRONG, "lib_b.js": _WEAK}, _MISSING),
+        ({"view.js": _JS_CALL, "lib_a.js": _STRONG, "lib_b.js": _STRONG}, _ENTITY),
+        ({"view.js": _STRONG + _JS_CALL, "lib.js": _WEAK}, _ENTITY),
+        ({"view.js": _WEAK + _JS_CALL, "lib.js": _STRONG}, _MISSING),
+        ({"view.js": _STRONG + _WEAK + _JS_CALL}, _MISSING),
     ],
     ids=["any-weak", "all-strong", "local-strong", "local-weak", "two-local"],
 )
 def test_every_applicable_definition_must_escape(tmp_path, capsys, files, expected):
-    check, _ = _evaluate(tmp_path, capsys, files)
+    check, findings = _evaluate(tmp_path, capsys, files)
 
-    assert check["status"] == expected
+    _assert_quote(check, findings, expected)
 
 
 def test_undeclared_escaper_is_unavailable(tmp_path, capsys):
@@ -409,7 +420,7 @@ _HOWL_HELPED = '(defun esc (s) (quote_it s))\n(defun quote_it (s) (str_replace s
 def test_what_the_escaper_reaches_counts(tmp_path, capsys, name, source):
     check, findings = _evaluate(tmp_path, capsys, {name: source})
 
-    assert (check["status"], findings) == ("VERIFIED", [])
+    _assert_quote(check, findings, _ENTITY)
 
 
 @pytest.mark.parametrize(
@@ -476,8 +487,7 @@ def test_what_the_escaper_reaches_counts(tmp_path, capsys, name, source):
 def test_what_the_escaper_does_not_reach_does_not_count(tmp_path, capsys, name, source):
     check, findings = _evaluate(tmp_path, capsys, {name: source})
 
-    assert check["status"] == "FAILED"
-    assert [row["rule"] for row in findings] == ["markup.escaper_context_mismatch"]
+    _assert_quote(check, findings, _MISSING)
 
 
 def test_a_large_minified_file_is_read_in_linear_time():
@@ -517,27 +527,27 @@ _PY_INSIDE = (
 @pytest.mark.parametrize(
     ("name", "source", "expected"),
     [
-        ("view.js", _LOCAL % (_ENTRIES, '/[&<>"]/g'), "FAILED"),
-        ("view.js", _LOCAL % (_ENTRIES, "/[&<>\"']/g"), "VERIFIED"),
-        ("view.js", _LOCAL.replace(";", "\n") % (_ENTRIES, "/[&']/g"), "VERIFIED"),
-        ("view.js", _NAMELESS % ('/[&<>"]/g', _ENTRIES), "FAILED"),
-        ("view.js", _NAMELESS % ("/[&<>\"']/g", _ENTRIES), "VERIFIED"),
-        ("view.js", _BREAKS % ("", '()=>"<br>"'), "VERIFIED"),
-        ("view.js", _BREAKS % ('const BR="<br>";\n', "BR"), "VERIFIED"),
-        ("view.js", _BREAKS.replace("M[c]||c", "c") % ("", '()=>"<br>"'), "FAILED"),
-        ("view.py", _PY_TAKEN % '    text = s.replace("&","&amp;")' + _PY_CALL, "FAILED"),
-        ("view.py", _PY_TAKEN % "    for text in s:\n        pass" + _PY_CALL, "FAILED"),
-        ("view.py", _PY_TAKEN % "    with s as text:\n        pass" + _PY_CALL, "FAILED"),
-        ("view.py", _PY_TAKEN % "    if (text := s):\n        pass" + _PY_CALL, "FAILED"),
-        ("view.py", _PY_TAKEN % "    other = s" + _PY_CALL, "VERIFIED"),
-        ("view.py", _PY_MAP + _PY_COMPILED % "[&<]" + _PY_CALL, "FAILED"),
-        ("view.py", _PY_MAP + _PY_COMPILED % "[&']" + _PY_CALL, "VERIFIED"),
-        ("view.py", _PY_MAP + _PY_SUB % "[&<]" + _PY_CALL, "FAILED"),
-        ("view.py", _PY_MAP + _PY_SUB % "[&']" + _PY_CALL, "VERIFIED"),
-        ("view.py", _PY_MAP + _PY_NAMED % "[&<]" + _PY_CALL, "FAILED"),
-        ("view.py", _PY_MAP + _PY_NAMED % "[&']" + _PY_CALL, "VERIFIED"),
-        ("view.py", _PY_INSIDE % "[&<]" + _PY_CALL, "FAILED"),
-        ("view.py", _PY_INSIDE % "[&']" + _PY_CALL, "VERIFIED"),
+        ("view.js", _LOCAL % (_ENTRIES, '/[&<>"]/g'), _MISSING),
+        ("view.js", _LOCAL % (_ENTRIES, "/[&<>\"']/g"), _ENTITY),
+        ("view.js", _LOCAL.replace(";", "\n") % (_ENTRIES, "/[&']/g"), _ENTITY),
+        ("view.js", _NAMELESS % ('/[&<>"]/g', _ENTRIES), _MISSING),
+        ("view.js", _NAMELESS % ("/[&<>\"']/g", _ENTRIES), _ENTITY),
+        ("view.js", _BREAKS % ("", '()=>"<br>"'), _ENTITY),
+        ("view.js", _BREAKS % ('const BR="<br>";\n', "BR"), _ENTITY),
+        ("view.js", _BREAKS.replace("M[c]||c", "c") % ("", '()=>"<br>"'), _MISSING),
+        ("view.py", _PY_TAKEN % '    text = s.replace("&","&amp;")' + _PY_CALL, _MISSING),
+        ("view.py", _PY_TAKEN % "    for text in s:\n        pass" + _PY_CALL, _MISSING),
+        ("view.py", _PY_TAKEN % "    with s as text:\n        pass" + _PY_CALL, _MISSING),
+        ("view.py", _PY_TAKEN % "    if (text := s):\n        pass" + _PY_CALL, _MISSING),
+        ("view.py", _PY_TAKEN % "    other = s" + _PY_CALL, _ENTITY),
+        ("view.py", _PY_MAP + _PY_COMPILED % "[&<]" + _PY_CALL, _MISSING),
+        ("view.py", _PY_MAP + _PY_COMPILED % "[&']" + _PY_CALL, _ENTITY),
+        ("view.py", _PY_MAP + _PY_SUB % "[&<]" + _PY_CALL, _MISSING),
+        ("view.py", _PY_MAP + _PY_SUB % "[&']" + _PY_CALL, _ENTITY),
+        ("view.py", _PY_MAP + _PY_NAMED % "[&<]" + _PY_CALL, _MISSING),
+        ("view.py", _PY_MAP + _PY_NAMED % "[&']" + _PY_CALL, _ENTITY),
+        ("view.py", _PY_INSIDE % "[&<]" + _PY_CALL, _MISSING),
+        ("view.py", _PY_INSIDE % "[&']" + _PY_CALL, _ENTITY),
     ],
     ids=[
         "local-map-missed",
@@ -566,9 +576,9 @@ _PY_INSIDE = (
 def test_an_entry_counts_only_where_it_can_be_reached(tmp_path, capsys, name, source, expected):
     call = "" if name.endswith(".py") else _USE
 
-    check, _ = _evaluate(tmp_path, capsys, {name: source + call})
+    check, findings = _evaluate(tmp_path, capsys, {name: source + call})
 
-    assert check["status"] == expected
+    _assert_quote(check, findings, expected)
 
 
 @pytest.mark.parametrize(
@@ -580,38 +590,38 @@ def test_an_entry_counts_only_where_it_can_be_reached(tmp_path, capsys, name, so
         "escapeHtml",
     ],
 )
-@pytest.mark.parametrize(("quote", "expected"), [("'", "VERIFIED"), ("&", "FAILED")])
+@pytest.mark.parametrize(("quote", "expected"), [("'", _ENTITY), ("&", _MISSING)])
 def test_an_alias_stands_for_what_it_names(tmp_path, capsys, alias, quote, expected):
     function = alias.rsplit(".", 1)[-1]
     library = f"function {function}(s){{return s.replace(/{quote}/g,'&#39;')}}\n"
     files = {"view.js": f"const esc = {alias};\n" + _USE, "lib.js": library}
 
-    check, _ = _evaluate(tmp_path, capsys, files)
+    check, findings = _evaluate(tmp_path, capsys, files)
 
-    assert check["status"] == expected
+    _assert_quote(check, findings, expected)
 
 
 @pytest.mark.parametrize(
     ("files", "expected"),
     [
-        ({"lib.js": "const esc = window.util.esc;\n"}, "FAILED"),
-        ({"lib.js": "const esc = a.other;\n", "lib2.js": "const other = b.esc;\n"}, "FAILED"),
+        ({"lib.js": "const esc = window.util.esc;\n"}, _MISSING),
+        ({"lib.js": "const esc = a.other;\n", "lib2.js": "const other = b.esc;\n"}, _MISSING),
         (
             {
                 "lib.js": "const esc = a.other;\n",
                 "lib2.js": "const other = b.esc;\n",
                 "lib3.js": _STRONG,
             },
-            "VERIFIED",
+            _ENTITY,
         ),
-        ({"lib.js": _STRONG, "lib2.js": _WEAK}, "FAILED"),
-        ({"lib.js": "function esc(s){return s}\n", "lib2.js": _STRONG}, "FAILED"),
+        ({"lib.js": _STRONG, "lib2.js": _WEAK}, _MISSING),
+        ({"lib.js": "function esc(s){return s}\n", "lib2.js": _STRONG}, _MISSING),
     ],
     ids=["nothing-named", "circle", "circle-with-an-end", "one-weak", "one-empty"],
 )
 def test_aliases_are_followed_to_every_definition(tmp_path, capsys, files, expected):
     view = "const esc = window.util.esc;\n" + _USE
 
-    check, _ = _evaluate(tmp_path, capsys, {"view.js": view, **files})
+    check, findings = _evaluate(tmp_path, capsys, {"view.js": view, **files})
 
-    assert check["status"] == expected
+    _assert_quote(check, findings, expected)

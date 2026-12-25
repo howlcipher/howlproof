@@ -1246,7 +1246,9 @@ def test_replay_fixed_unread_escaper_beside_a_recorded_finding_is_inconclusive(t
 def test_replay_fixed_escaper_moved_out_of_the_sources_is_inconclusive(tmp_path, capsys):
     # An escaped attribute quote, which the recorded text step does not match.
     handler = 'const row = "<a onclick=\\"pick(\'" + esc(name) + "\')\\">x</a>";\n'
-    strong = _ESCAPER.replace('"&quot;"); }', '"&quot;").split("\'").join("&#39;"); }')
+    # A script escape: an entity would turn back into a quote before the handler runs.
+    script = '.split("\\\\").join("\\\\\\\\").split("\'").join("\\\\x27")'
+    strong = _ESCAPER.replace('"&quot;"); }', f'"&quot;"){script}; }}')
     contract = (
         "schema_version: 1\nartifact: moved\nprofiles: [markup.escaping]\n"
         "markup:\n  sources: ['view*.js']\n  escape_functions: [esc]\n"
