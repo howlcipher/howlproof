@@ -117,8 +117,9 @@ class MarkupEscaping(Evaluator):
             return Outcome(checks=[self.unavailable(not_read)])
         if unread:
             limitation += f"; {not_read}"
-        # replay-fixed reads this: a check with an unread escaper cannot show a fix holds.
-        partly = {"undefined_escapers": unread} if unread else {}
+        # replay-fixed reads this key: a check that left something unread cannot show a fix holds.
+        missing = [f"no declared source defines the escaper {use}" for use in unread]
+        partly = {"unread": missing} if missing else {}
         if not issues:
             return Outcome(
                 checks=[

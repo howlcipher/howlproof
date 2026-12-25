@@ -1545,12 +1545,12 @@ def _replay_one(
     explained = {f.get("check_id") for f in raised if f.get("fingerprint") in recorded}
     failed = [str(c["check_id"]) for c in relevant if c.get("status") == "FAILED"]
     # A FAILED check may also have left something unread, which its findings do not show.
-    unread_escapers = [
-        str(use) for c in relevant for use in (c.get("detail") or {}).get("undefined_escapers", [])
+    left_unread = [
+        str(item) for c in relevant for item in (c.get("detail") or {}).get("unread", [])
     ]
     accounted = (
         bool(original)
-        and not unread_escapers
+        and not left_unread
         and all(c.get("status") in {"VERIFIED", "FAILED"} for c in relevant)
         and not unrecorded
         and all(failed_id in explained for failed_id in failed)
@@ -1636,7 +1636,7 @@ def _replay_one(
         f"at {f.get('location') or 'no recorded location'}"
         for f in unrecorded
     ]
-    non_verified += [f"no declared source defines the escaper {use}" for use in unread_escapers]
+    non_verified += left_unread
     detail = ", ".join(non_verified)
     limitation = (
         "absence of a finding when the original check did not reach VERIFIED is not "
@@ -1647,10 +1647,10 @@ def _replay_one(
             "a finding the historical bundle does not record may be the same defect in a "
             "new form, so regression status is undetermined for this revision"
         )
-    elif unread_escapers:
+    elif left_unread:
         limitation = (
-            "nobody read what an undefined escaper does, so a finding's absence does not show "
-            "that the defect remains fixed"
+            "the check left something unread, so a finding's absence does not show that the "
+            "defect remains fixed"
         )
     return {
         "revision": sha,
