@@ -2,10 +2,23 @@
 
 ## Unreleased
 
+Stop reading a tool's missing answer as a clean one. `sast.bandit`, `deps.audit`,
+`go.fmt` and `cli.destructive`, now version 2, are `UNAVAILABLE` when their tool
+gave no readable report or left input out. Before, that counted as clean, and above
+fifty files bandit's report was never readable. `replay-fixed` sets a recorded text
+search aside when it also matches the commit that verified the fix, so a password
+replaced by a placeholder no longer reads as `REGRESSED`. `SIGTERM` and `SIGHUP`
+clean up as Ctrl-C does. `markup.escaping` follows `let`, `var`, helper functions,
+aliases and block scope, counts what stands in a replacement only for characters
+that its pattern can match, and reads large minified files in linear time. A ledger
+with malformed `counters` is refused, `scripts/replay_recorded.py` fails when another
+ledger below `dogfood/` holds a `VERIFIED_FIXED` finding, and its workflow runs on
+every change of the source.
+
 Fix six cases where replay or `markup.escaping` said more than the evidence
 showed. The evaluator, now version 3, counts only entities in the string literals
-of an escaper's own definition and of constants it names, so a comment, a regular
-expression or the next function no longer counts. An escaper that no declared
+of an escaper's own definition and of what it names in the same file, so a comment,
+a regular expression or the next function no longer counts. An escaper that no declared
 source defines makes the check `UNAVAILABLE`, and keeps a replay from reporting
 `STILL_FIXED` even when other recorded findings keep the check `FAILED`.
 `replay-fixed` replays the directory that was evaluated, not the whole
