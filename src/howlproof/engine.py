@@ -121,6 +121,8 @@ def evaluate(
                 checks_before = len(checks)
                 context.service_running = service.running
                 _run_one(evaluator, context, checks, findings)
+                if service.note and service.note not in context.notes:
+                    context.notes.append(service.note)
                 if len(checks) == checks_before:
                     checks.append(evaluator.errored("the evaluator returned no result at all"))
 

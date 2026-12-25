@@ -5,6 +5,9 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
+from collections.abc import Callable
+from contextlib import suppress
 
 
 def stop(process: subprocess.Popen[str], *, timeout: int = 10, kill: bool = False) -> None:
@@ -27,6 +30,21 @@ def stop(process: subprocess.Popen[str], *, timeout: int = 10, kill: bool = Fals
     finally:
         if os.name == "posix":
             _signal_group(process.pid, signal.SIGKILL)
+
+
+def stop_detached(find: Callable[[], list[int]], *, timeout: float = 5) -> None:
+    """Stop what left the process group. `find` names only processes known to be our own."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in find():
+            with suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, sig)
+        deadline = time.monotonic() + timeout
+        while find():
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        else:
+            return
 
 
 def _signal_group(pid: int, sig: int) -> None:

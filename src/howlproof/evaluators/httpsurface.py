@@ -20,7 +20,7 @@ from howlproof.model import (
     Severity,
 )
 from howlproof.registry import Context, Evaluator, Outcome
-from howlproof.service import request
+from howlproof.service import HttpResponse, request
 
 #: Responses that leak implementation internals to a caller who sent bad input.
 LEAK_MARKERS = (
@@ -50,6 +50,16 @@ class _LiveEvaluator(Evaluator):
             )
             return self.unavailable(note)
         return None
+
+    def after_restart(self, context: Context) -> HttpResponse:
+        """What the restarted service answers. Ask only once the runner says that it is ours."""
+        assert context.config.service is not None
+        return request(
+            context.service_base_url,
+            context.config.service.ready_method,
+            context.config.service.ready_path,
+            body={} if context.config.service.ready_method == "POST" else None,
+        )
 
 
 class HttpAuthorization(_LiveEvaluator):
@@ -457,16 +467,13 @@ class ServiceRestart(_LiveEvaluator):
                 ]
             )
         recovered = runner.restart()
-        after = request(
-            context.service_base_url,
-            context.config.service.ready_method,
-            context.config.service.ready_path,
-            body={} if context.config.service.ready_method == "POST" else None,
-        )
+        if runner.displaced:
+            return Outcome(checks=[self.unavailable(runner.note)])
+        after = self.after_restart(context) if recovered else None
         transcript = {
             "before": before.to_dict(),
             "restarted": recovered,
-            "after": after.to_dict(),
+            "after": after.to_dict() if after else None,
             "startup_log": runner.startup_log[-4000:],
         }
         ref = context.save_evidence_json(self.id, "restart.json", transcript)
@@ -474,7 +481,7 @@ class ServiceRestart(_LiveEvaluator):
             "one clean stop and start; it does not simulate a crash, a partial write, or "
             "concurrent traffic during shutdown"
         )
-        if recovered and after.status and after.status < 500:
+        if after and after.status and after.status < 500:
             persisted = before.body == after.body
             return Outcome(
                 checks=[
@@ -503,6 +510,9 @@ class ServiceRestart(_LiveEvaluator):
                     confidence=Confidence.CONFIRMED,
                     summary="After a terminate and start cycle the ready endpoint did not answer.",
                     evidence=json.dumps(transcript, indent=2)[:4000],
+                    reproduction=Reproduction.by_reevaluation(
+                        self.id, "Start the service, stop it, and start it again."
+                    ),
                     remediation="Make startup tolerate the state left by a previous run.",
                     rule="service.restart.no_recovery",
                 )
@@ -629,17 +639,13 @@ class StoreCorruption(_LiveEvaluator):
         original = path.read_text()
         path.write_text(original[: len(original) // 2] + "{{ truncated by howlproof")
         recovered = runner.restart()
-        assert context.config.service is not None
-        after = request(
-            context.service_base_url,
-            context.config.service.ready_method,
-            context.config.service.ready_path,
-            body={} if context.config.service.ready_method == "POST" else None,
-        )
+        if runner.displaced:
+            return Outcome(checks=[self.unavailable(runner.note)])
+        after = self.after_restart(context) if recovered else None
         transcript = {
             "store": corrupted,
             "restarted": recovered,
-            "after": after.to_dict(),
+            "after": after.to_dict() if after else None,
             "startup_log": runner.startup_log[-4000:],
         }
         ref = context.save_evidence_json(self.id, "corrupt-store.json", transcript)
@@ -647,12 +653,12 @@ class StoreCorruption(_LiveEvaluator):
             "the corruption was injected by the evaluator into the workspace copy, so this is "
             "a simulated fault; the artifact's reaction to it is a real observation"
         )
-        clean = (recovered and after.status and after.status < 500) or (
+        clean = (after and after.status and after.status < 500) or (
             not recovered and bool(runner.startup_log)
         )
         summary = (
             f"with {corrupted} truncated the artifact "
-            + ("started and answered" if recovered and after.status else "refused to start")
+            + ("started and answered" if after and after.status else "refused to start")
             + (" with a diagnostic" if runner.startup_log else " silently")
         )
         if clean:
