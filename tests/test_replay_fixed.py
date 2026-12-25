@@ -2139,15 +2139,8 @@ def test_workflow_replay_fixed_static_validation():
             "scripts/replay_recorded.py",
             "scripts/prepare_howlboard.sh",
             "dogfood/howlboard/**",
-            "src/howlproof/regression_replay.py",
-            "src/howlproof/reproduce.py",
-            "src/howlproof/evaluators/web.py",
-            "src/howlproof/evaluators/markup.py",
-            "src/howlproof/config.py",
-            "src/howlproof/engine.py",
-            "src/howlproof/ledger.py",
-            "src/howlproof/service.py",
-            "src/howlproof/target.py",
+            "src/howlproof/**",
+            "pyproject.toml",
         ]
     }
     assert set(doc["jobs"]) == {"replay-synthetic", "replay-recorded"}
@@ -2270,3 +2263,124 @@ def test_replay_fixed_stdout_is_scrubbed_like_report(tmp_path, capsys, monkeypat
     report = json.loads(captured.out)
     disk_report = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
     assert report == disk_report
+
+
+_SECRET = 'password = "S3cr3tHunter99"\n'
+_PLACEHOLDER = 'password = "changeme"\n'
+
+
+def _probe_fix_fixture(
+    tmp_path: Path, capsys: Any, *, sub: str = "", dirty: bool = False, fix: str = _PLACEHOLDER
+) -> dict[str, Any]:
+    """A secret finding whose fix leaves text that the recorded probe still matches."""
+    top = tmp_path / "plain-repo"
+    repo = top / sub
+    repo.mkdir(parents=True)
+    _git(top, "init", "-b", "main")
+    contract = "schema_version: 1\nartifact: probe\nprofiles: [secrets.scan]\n"
+    (repo / "howlproof.yaml").write_text(contract, encoding="utf-8")
+    (repo / "app.py").write_text(_SECRET, encoding="utf-8")
+    _commit_all(top, "defect")
+    ledger = tmp_path / "historical-ledger"
+    main(["evaluate", str(repo), "--evidence-root", str(ledger), "--json"])
+    evaluated = json.loads(capsys.readouterr().out)
+    [finding] = evaluated["findings"]
+    (repo / "app.py").write_text(fix, encoding="utf-8")
+    fixed = _commit_all(top, "fix")
+    if dirty:
+        (top / "note.txt").write_text("uncommitted\n", encoding="utf-8")
+    arguments = ["--bundle", evaluated["path"], "--target", str(repo)]
+    assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
+    capsys.readouterr()
+    return {"top": top, "repo": repo, "ledger": ledger, "fixed": fixed}
+
+
+@pytest.mark.parametrize("sub", ["", "svc/"])
+def test_replay_fixed_probe_that_matches_the_fix_is_set_aside(tmp_path, capsys, sub):
+    fixture = _probe_fix_fixture(tmp_path, capsys, sub=sub)
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["fixed"])
+    [item] = report["results"]
+    assert (code, item["status"]) == (0, "STILL_FIXED"), item["reason"]
+    assert item["replay_outcome"] == "CONFIRMED"
+    assert "reproduction was set aside" in item["reason"]
+    assert "also confirms at" in item["reason"] and fixture["fixed"][:12] in item["reason"]
+
+
+def test_replay_fixed_secret_returning_after_a_placeholder_fix_is_regressed(tmp_path, capsys):
+    fixture = _probe_fix_fixture(tmp_path, capsys)
+    (fixture["repo"] / "app.py").write_text(_SECRET, encoding="utf-8")
+    back = _commit_all(fixture["top"], "back")
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, back)
+    assert (code, report["results"][0]["status"]) == (30, "REGRESSED")
+
+
+def test_replay_fixed_probe_that_misses_the_fix_stays_regressed(tmp_path, capsys):
+    fixture = _probe_fix_fixture(tmp_path, capsys, fix="password = None\n")
+    (fixture["repo"] / "app.py").write_text(_PLACEHOLDER, encoding="utf-8")
+    later = _commit_all(fixture["top"], "placeholder")
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, later)
+    [item] = report["results"]
+    assert (code, item["status"]) == (30, "REGRESSED")
+    assert "does not confirm at" in item["reason"]
+
+
+@pytest.mark.parametrize("case", ["dirty", "bundle-missing", "commit-unmaterialised"])
+def test_replay_fixed_unreadable_verified_commit_stays_regressed(
+    tmp_path, capsys, monkeypatch, case
+):
+    fixture = _probe_fix_fixture(tmp_path, capsys, dirty=case == "dirty")
+    (fixture["repo"] / "other.py").write_text("x = 1\n", encoding="utf-8")
+    later = _commit_all(fixture["top"], "later")
+    reason = "uncommitted changes"
+    if case == "bundle-missing":
+        ledger = json.loads((fixture["ledger"] / "ledger.json").read_text())
+        [entry] = ledger["artifacts"]["probe"]["findings"].values()
+        shutil.rmtree(fixture["ledger"] / entry["history"][-1]["run_id"])
+        reason = "cannot be used"
+    if case == "commit-unmaterialised":
+        original = rr._materialise_revision
+
+        def materialise(repo, sha, *args):
+            if sha == fixture["fixed"]:
+                raise ValueError("simulated limit")
+            original(repo, sha, *args)
+
+        monkeypatch.setattr(rr, "_materialise_revision", materialise)
+        reason = "simulated limit"
+
+    code, report = _replay_cli(fixture, tmp_path, capsys, later)
+    [item] = report["results"]
+    assert (code, item["status"]) == (30, "REGRESSED")
+    assert "could not be checked" in item["reason"] and reason in item["reason"]
+
+
+def test_replay_fixed_checks_the_verified_commit_once_and_removes_it(tmp_path, capsys, monkeypatch):
+    fixture = _probe_fix_fixture(tmp_path, capsys)
+    later = _commit_all(fixture["top"], "later")
+    original = rr._materialise_revision
+    written: list[tuple[str, Path]] = []
+
+    def materialise(repo, sha, dest, *args):
+        written.append((sha, dest))
+        original(repo, sha, dest, *args)
+
+    monkeypatch.setattr(rr, "_materialise_revision", materialise)
+    code, report = _replay_cli(fixture, tmp_path, capsys, fixture["fixed"], later)
+    assert code == 0
+    assert [row["status"] for row in report["results"]] == ["STILL_FIXED"] * 2
+    assert len(written) == 3
+    assert not any(dest.exists() for _, dest in written)
+
+
+def test_replay_fixed_verified_commit_is_prepared_like_a_revision(tmp_path, capsys):
+    fixture = _probe_fix_fixture(tmp_path, capsys)
+    log = tmp_path / "prepared"
+    script = _prepare_script(tmp_path, f"echo $HOWLPROOF_REVISION >> '{log}'")
+    later = _commit_all(fixture["top"], "later")
+
+    code, _ = _replay_cli(fixture, tmp_path, capsys, later, prepare=script)
+    assert code == 0
+    assert log.read_text().split() == [later, fixture["fixed"]]

@@ -10,15 +10,8 @@ on:
       - 'scripts/replay_recorded.py'
       - 'scripts/prepare_howlboard.sh'
       - 'dogfood/howlboard/**'
-      - 'src/howlproof/regression_replay.py'
-      - 'src/howlproof/reproduce.py'
-      - 'src/howlproof/evaluators/web.py'
-      - 'src/howlproof/evaluators/markup.py'
-      - 'src/howlproof/config.py'
-      - 'src/howlproof/engine.py'
-      - 'src/howlproof/ledger.py'
-      - 'src/howlproof/service.py'
-      - 'src/howlproof/target.py'
+      - 'src/howlproof/**'
+      - 'pyproject.toml'
 permissions:
   contents: read
 concurrency:

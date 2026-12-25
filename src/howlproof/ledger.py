@@ -258,6 +258,10 @@ def _check_artifact(name: str, record: Any) -> None:
     where = f"ledger artifact {name!r}"
     if not isinstance(record, dict):
         raise LedgerError(f"{where} must be an object")
+    counters = record.get("counters", {})
+    # type(), because a bool is an int to isinstance.
+    if not isinstance(counters, dict) or any(type(n) is not int for n in counters.values()):
+        raise LedgerError(f"{where}: counters must be an object of integers")
     findings = record.get("findings", {})
     if not isinstance(findings, dict):
         raise LedgerError(f"{where}: findings must be an object")

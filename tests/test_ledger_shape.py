@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from howlproof.cli import main
 from howlproof.ledger import LEDGER_SCHEMA, Ledger, LedgerError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,28 @@ def test_damaged_artifact_is_refused_by_name(tmp_path, record):
     message = str(raised.value)
     assert "\n" not in message
     message.encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    "counters", [[1], {"SEC": "x"}, {"SEC": 1.5}, {"SEC": True}, {"SEC": None}, None, "text"]
+)
+def test_counters_of_the_wrong_kind_are_refused(tmp_path, counters):
+    _write_ledger(tmp_path, {"fixture": {"counters": counters, "findings": {}}})
+
+    with pytest.raises(LedgerError, match="'fixture'.*counters"):
+        Ledger.open(tmp_path)
+
+
+def test_evaluate_refuses_bad_counters_without_a_traceback(tmp_path, capsys):
+    proof = tmp_path / "proof"
+    proof.mkdir()
+    _write_ledger(proof, {"fixture": {"counters": [1], "findings": {}}})
+    artifact = tmp_path / "artifact"
+    artifact.mkdir()
+    (artifact / "a.txt").write_text("x", encoding="utf-8")
+
+    assert main(["evaluate", str(artifact), "--evidence-root", str(proof)]) == 2
+    assert "counters" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

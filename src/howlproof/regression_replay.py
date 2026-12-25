@@ -224,6 +224,8 @@ def replay_fixed(
         commit_reasons: dict[str, str] = {}
         #: The paths of each recorded commit that an older bundle's finding is checked against.
         commit_paths: dict[str, set[str]] = {}
+        #: What each finding's verified commit showed about its reproduction, asked once.
+        probe_checks: dict[tuple[str, str, str], tuple[bool, str]] = {}
 
         for sha in resolved_revisions:
             with tempfile.TemporaryDirectory(prefix="howlproof-replay-rev-") as scratch:
@@ -299,6 +301,9 @@ def replay_fixed(
                             ledger_root=resolved_ledger,
                             repo_root=resolved_repo,
                             prefix=prefix,
+                            probe_checks=probe_checks,
+                            executable=executable,
+                            probe_log_dir=run_dir / "verified" / item_dir_name,
                         )
                         item.setdefault("other_open_findings", [])
                         results.append(item)
@@ -1064,42 +1069,10 @@ def _unproven_removal(
     prefix: str,
 ) -> str:
     """Why the verified fix is not shown to have removed the file, or an empty string."""
-    history = entry.get("history")
-    runs = [
-        str(event.get("run_id", ""))
-        for event in (history if isinstance(history, list) else [])
-        if isinstance(event, dict) and event.get("state") == FindingState.VERIFIED_FIXED.value
-    ]
-    run_id = runs[-1] if runs else ""
-    if run_id in {"", ".", ".."} or Path(run_id).name != run_id:
-        return "the ledger names no usable verification run"
-    directory = ledger_root / run_id
-    if directory.is_symlink():
-        return f"the verification bundle {run_id} cannot be used: it is a symlink"
+    commit, problem = _verification_commit(entry, ledger_root, repo_root, prefix)
+    if problem:
+        return problem
     try:
-        verified = Bundle.load(directory)
-    except (OSError, ValueError) as error:
-        return f"the verification bundle {run_id} cannot be used: {error}"
-    target = verified.get("target")
-    if not isinstance(target, dict) or target.get("is_git") is not True:
-        return "the fix was not verified in a Git work tree"
-    if target.get("dirty") is not False:
-        return "the fix was verified with uncommitted changes"
-    if target.get("git_prefix", prefix) != prefix:
-        return "the fix was verified on another directory of the repository"
-    commit = target.get("commit")
-    if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
-        return "the verification bundle records no commit"
-    missing = _missing_commit_reason(repo_root, commit)
-    if missing:
-        return f"the commit that verified the fix cannot be read: {missing}"
-    try:
-        if prefix:
-            deadline = time.monotonic() + GIT_DEADLINE_SECONDS
-            row = _tree_entry(repo_root, commit, prefix.removesuffix("/"), deadline)
-            # A file or submodule under that name is not the directory.
-            if not row.startswith(b"040000 "):
-                return f"the commit that verified the fix does not hold the directory {prefix!r}"
         if _commit_holds(repo_root, commit, prefix + path):
             return "the commit that verified the fix still holds it"
         # A path that was never there, such as one relative to an evaluated subdirectory,
@@ -1111,6 +1084,51 @@ def _unproven_removal(
     except (OSError, ValueError) as error:
         return f"Git could not confirm that the fix removed it: {error}"
     return ""
+
+
+def _verification_commit(
+    entry: dict[str, Any], ledger_root: Path, repo_root: Path, prefix: str
+) -> tuple[str, str]:
+    """The commit at which the fix was verified, or why there is none to rely on."""
+    history = entry.get("history")
+    runs = [
+        str(event.get("run_id", ""))
+        for event in (history if isinstance(history, list) else [])
+        if isinstance(event, dict) and event.get("state") == FindingState.VERIFIED_FIXED.value
+    ]
+    run_id = runs[-1] if runs else ""
+    if run_id in {"", ".", ".."} or Path(run_id).name != run_id:
+        return "", "the ledger names no usable verification run"
+    directory = ledger_root / run_id
+    if directory.is_symlink():
+        return "", f"the verification bundle {run_id} cannot be used: it is a symlink"
+    try:
+        verified = Bundle.load(directory)
+    except (OSError, ValueError) as error:
+        return "", f"the verification bundle {run_id} cannot be used: {error}"
+    target = verified.get("target")
+    if not isinstance(target, dict) or target.get("is_git") is not True:
+        return "", "the fix was not verified in a Git work tree"
+    if target.get("dirty") is not False:
+        return "", "the fix was verified with uncommitted changes"
+    if target.get("git_prefix", prefix) != prefix:
+        return "", "the fix was verified on another directory of the repository"
+    commit = target.get("commit")
+    if not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
+        return "", "the verification bundle records no commit"
+    missing = _missing_commit_reason(repo_root, commit)
+    if missing:
+        return "", f"the commit that verified the fix cannot be read: {missing}"
+    if prefix:
+        try:
+            deadline = time.monotonic() + GIT_DEADLINE_SECONDS
+            row = _tree_entry(repo_root, commit, prefix.removesuffix("/"), deadline)
+        except (OSError, ValueError) as error:
+            return "", f"Git could not read the commit that verified the fix: {error}"
+        # A file or submodule under that name is not the directory.
+        if not row.startswith(b"040000 "):
+            return "", f"the commit that verified the fix does not hold the directory {prefix!r}"
+    return commit, ""
 
 
 def _commit_holds(repo_root: Path, commit: str, path: str) -> bool:
@@ -1136,6 +1154,51 @@ def _tree_entry(repo_root: Path, commit: str, path: str, deadline: float) -> byt
         output = process.stdout.read(_COPY_CHUNK)
         _finish_git(process, "ls-tree", deadline)
     return output
+
+
+def _probe_matches_fix(
+    finding: dict[str, Any],
+    entry: dict[str, Any],
+    config: ProofConfig,
+    ledger_root: Path,
+    repo_root: Path,
+    prefix: str,
+    executable: Path | None,
+    log_dir: Path,
+) -> tuple[bool, str]:
+    """Whether the reproduction also confirms where the fix was verified, and what that showed.
+
+    A text search that also matches the repaired code cannot tell the defect from the fix.
+    """
+    unchecked = "it could not be checked against the commit that verified the fix"
+    commit, problem = _verification_commit(entry, ledger_root, repo_root, prefix)
+    if problem:
+        return False, f"{unchecked}: {problem}"
+    try:
+        with tempfile.TemporaryDirectory(prefix="howlproof-replay-rev-") as scratch:
+            tree = Path(scratch).resolve() / "tree"
+            _materialise_revision(repo_root, commit, tree, _Materialised(), 0.0, prefix)
+            with _isolated_git_discovery(tree):
+                # Prepared like any revision, so that a build output can be searched.
+                if executable is not None:
+                    _, failure = _run_prepare(executable, commit, tree, log_dir)
+                    if failure:
+                        return False, f"{unchecked}: {failure}"
+                result = replay(finding, tree, config)
+    except (TargetError, OSError, ValueError) as error:
+        return False, f"{unchecked}: {commit[:12]}: {error}"
+    if result.integrity_violation:
+        raise ReplayIntegrityError(
+            f"the copy of {commit} mutated during reproduction replay: {result.reason}"
+        )
+    if result.outcome != CONFIRMED:
+        return False, (
+            f"the reproduction does not confirm at {commit[:12]}, where the fix was verified"
+        )
+    return True, (
+        f"the recorded reproduction was set aside: it also confirms at {commit[:12]}, where the "
+        "fix was verified, so it cannot tell the defect from the fix"
+    )
 
 
 def _locate_historical_bundle(
@@ -1315,6 +1378,9 @@ def _replay_one(
     ledger_root: Path,
     repo_root: Path,
     prefix: str,
+    probe_checks: dict[tuple[str, str, str], tuple[bool, str]],
+    executable: Path | None,
+    probe_log_dir: Path,
 ) -> dict[str, Any]:
     artifact = str(entry["artifact"])
     finding_id = str(entry["id"])
@@ -1507,12 +1573,34 @@ def _replay_one(
     relevant = [c for c in eval_result.get("checks", []) if of_evaluator(c["check_id"])]
     original = [c for c in relevant if c["check_id"] == check_id]
 
-    if replay_outcome == CONFIRMED or matched_findings:
+    confirmed = replay_outcome == CONFIRMED
+    probe_note = ""
+    confirming = {step["kind"] for step in replay_steps if step["matched"]}
+    text_only = confirming == {"file_probe"}
+    if confirmed and text_only and not matched_findings:
+        key = (artifact, finding_id, fingerprint)
+        if key not in probe_checks:
+            probe_checks[key] = _probe_matches_fix(
+                historical_finding,
+                entry,
+                config,
+                ledger_root,
+                repo_root,
+                prefix,
+                executable,
+                probe_log_dir,
+            )
+        set_aside, probe_note = probe_checks[key]
+        confirmed = not set_aside
+
+    if confirmed or matched_findings:
         parts = []
-        if replay_outcome == CONFIRMED:
+        if confirmed:
             parts.append(f"recorded reproduction confirmed the defect ({replay_reason})")
         if matched_findings:
             parts.append(f"scoped evaluator {evaluator_id} re-raised fingerprint {fingerprint}")
+        if probe_note:
+            parts.append(probe_note)
         return {
             "revision": sha,
             "artifact": artifact,
@@ -1584,7 +1672,7 @@ def _replay_one(
             "replay_reason": replay_reason,
             "replay_steps": replay_steps,
             "evidence_bundle": evidence_bundle,
-            "reason": unread,
+            "reason": "; ".join(filter(None, [unread, probe_note])),
             "limitation": (
                 "a check that did not see the finding's file cannot establish that the "
                 "defect remains fixed"
@@ -1620,7 +1708,7 @@ def _replay_one(
             "replay_steps": replay_steps,
             "evidence_bundle": evidence_bundle,
             "other_open_findings": others,
-            "reason": reason,
+            "reason": "; ".join(filter(None, [reason, probe_note])),
             "limitation": limitation,
         }
 
@@ -1664,7 +1752,15 @@ def _replay_one(
         "replay_reason": replay_reason,
         "replay_steps": replay_steps,
         "evidence_bundle": evidence_bundle,
-        "reason": f"scoped re-evaluation cannot show that {check_id} still holds: {detail}",
+        "reason": "; ".join(
+            filter(
+                None,
+                [
+                    f"scoped re-evaluation cannot show that {check_id} still holds: {detail}",
+                    probe_note,
+                ],
+            )
+        ),
         "limitation": limitation,
     }
 

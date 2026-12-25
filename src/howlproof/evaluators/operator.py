@@ -299,6 +299,7 @@ class CliDestructive(Evaluator):
     """Destructive operations should be hard to reach by accident."""
 
     id = "cli.destructive"
+    version = "2"
     adversary = Adversary.OPERATOR
 
     def applicable(self, context: Context) -> tuple[bool, str]:
@@ -315,22 +316,37 @@ class CliDestructive(Evaluator):
                 return Outcome(checks=[self.unavailable(env.reason)])
         rows: list[dict[str, object]] = []
         unguarded: list[str] = []
+        failed_help: list[str] = []
         for subcommand in cli.destructive_subcommands:
             result = context.target.run([*cli.command, subcommand, cli.help_flag], timeout=120)
             text = (result.stdout + result.stderr).lower()
-            guarded = any(
+            named = any(
                 token in text for token in ("--force", "--yes", "--confirm", "--dry-run", "-f,")
             )
+            # An error message that names a flag is not help text that offers it.
+            guarded = named and result.ok
             rows.append(
                 {"subcommand": subcommand, "guarded": guarded, "exit_code": result.exit_code}
             )
-            if not guarded:
+            if result.timed_out or (named and not result.ok):
+                failed_help.append(subcommand)
+            elif not guarded:
                 unguarded.append(subcommand)
         ref = context.save_evidence_json(self.id, "destructive.json", rows)
         limitation = (
             "reads each destructive subcommand's own help text for a confirmation or dry-run "
             "flag; it does not execute the destructive operation"
         )
+        unread = [f"the help of {name!r} could not be read" for name in failed_help]
+        if failed_help and not unguarded:
+            return Outcome(
+                checks=[
+                    self.unavailable(
+                        "the help of these destructive subcommands failed, so whether they are "
+                        f"guarded was not established: {', '.join(failed_help)}"
+                    )
+                ]
+            )
         if unguarded:
             return Outcome(
                 checks=[
@@ -339,6 +355,7 @@ class CliDestructive(Evaluator):
                         "dry-run flag",
                         limitation,
                         evidence_refs=[ref],
+                        detail={"unread": unread} if unread else {},
                     )
                 ],
                 findings=[

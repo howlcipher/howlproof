@@ -213,6 +213,7 @@ class GoFmt(Evaluator):
     """gofmt reports by printing names, so exit status alone would be misleading."""
 
     id = "go.fmt"
+    version = "2"
     adversary = Adversary.FUNCTIONAL
     tools: ClassVar[dict[str, list[str]]] = {"gofmt": ["gofmt", "-h"]}
 
@@ -230,6 +231,19 @@ class GoFmt(Evaluator):
         ]
         ref = context.save_evidence(self.id, "gofmt.txt", result.stdout + result.stderr)
         limitation = "formatting only; it says nothing about correctness"
+        unread: list[str] = []
+        if not result.ok:
+            # gofmt still lists what it could read, and names the rest only on stderr.
+            errors = result.stderr.strip().splitlines()[:3]
+            why = "; ".join(errors) or f"it exited with status {result.exit_code}"
+            if result.timed_out:
+                why = "it did not finish within 300s"
+            if not unformatted:
+                return Outcome(
+                    checks=[self.unavailable(f"gofmt could not read all the Go source: {why}")]
+                )
+            unread = [f"gofmt could not read all the Go source: {why}"]
+            limitation = f"some source was not read; {limitation}"
         if not unformatted:
             return Outcome(
                 checks=[
@@ -248,7 +262,7 @@ class GoFmt(Evaluator):
                     limitation,
                     evidence_refs=[ref],
                     duration_ms=result.duration_ms,
-                    detail={"files": unformatted[:50]},
+                    detail={"files": unformatted[:50], **({"unread": unread} if unread else {})},
                 )
             ]
         )

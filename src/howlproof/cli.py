@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -259,11 +263,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+@contextmanager
+def _signals_as_interrupt() -> Iterator[None]:
+    """Let SIGTERM and SIGHUP end a run as Ctrl-C does, so that its cleanup happens."""
+    # Python allows handlers to be set from the main thread only.
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    interrupted = False
+
+    def interrupt(*_: object) -> None:
+        nonlocal interrupted
+        # `timeout` and systemd may signal twice, which must not cut the cleanup short.
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+
+    saved = {}
+    try:
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            # An ignored signal stays ignored, as SIGHUP is under nohup.
+            if number is not None and signal.getsignal(number) not in (signal.SIG_IGN, None):
+                saved[number] = signal.signal(number, interrupt)
+        yield
+    finally:
+        for number, previous in saved.items():
+            signal.signal(number, previous)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return _dispatch(args)
+        with _signals_as_interrupt():
+            return _dispatch(args)
     except (SignatureError, ReplayIntegrityError) as error:
         return _fail(str(error), EXIT_INTEGRITY)
     except (BundleError, LedgerError, TargetError, FixRefused, KeyError) as error:
@@ -283,7 +317,10 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as error:
         return _fail(f"{type(error).__name__}: {error}", EXIT_USAGE)
     except KeyboardInterrupt:
-        return _fail("interrupted", EXIT_INTERNAL)
+        # After a hangup there may be no terminal left to tell.
+        with suppress(OSError):
+            return _fail("interrupted", EXIT_INTERNAL)
+        return EXIT_INTERNAL
 
 
 def _dispatch(args: argparse.Namespace) -> int:
