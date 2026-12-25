@@ -38,7 +38,7 @@ def alive(pid):
     status = Path(f"/proc/{pid}/stat")
     try:
         return status.read_text().split()[2] != "Z"
-    except FileNotFoundError:
+    except OSError:  # gone before the open, or between the open and the read
         return False
 
 
