@@ -3,6 +3,7 @@
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 from howlproof.config import ProofConfig
 from howlproof.evaluators.pyenv import provision
 from howlproof.evidence import Bundle
+from howlproof.process import stop
 from howlproof.registry import Context
 from howlproof.service import ServiceRunner
 from howlproof.target import Target
@@ -69,6 +71,47 @@ def test_command_timeout_ends_descendants(tmp_path):
         path = context.target.workspace / "child.pid"
         if path.exists() and alive(int(path.read_text())):
             os.kill(int(path.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs process groups")
+@pytest.mark.parametrize("kill", [True, False])
+def test_an_interrupted_wait_does_not_hold_up_the_cleanup(kill):
+    """A signal can arrive after Popen.wait took its lock and before it entered `try`.
+
+    The lock then stays taken, and no later wait of that object sees the process end.
+    """
+    process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+    process._waitpid_lock.acquire()
+    started = time.monotonic()
+    try:
+        stop(process, kill=kill)
+
+        assert time.monotonic() - started < 5
+        assert not alive(process.pid)
+    finally:
+        process._waitpid_lock.release()
+        process.kill()
+        process.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs process groups")
+def test_a_process_that_ignores_the_first_signal_is_killed():
+    code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True)"
+    process = subprocess.Popen(
+        [sys.executable, "-c", f"{code}; time.sleep(60)"],
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert process.stdout.readline() == "1\n"
+        stop(process, timeout=1)
+
+        assert process.returncode == -signal.SIGKILL
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+        process.stdout.close()
 
 
 def test_verbose_service_can_become_ready(tmp_path):
