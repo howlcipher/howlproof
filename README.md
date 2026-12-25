@@ -675,16 +675,25 @@ It checks the two Markdown handoffs separately.
   It does not prove a value reaches that context. The browser-level
   `web.dom_injection` check exists to close that gap, and needs a running service
   and a declared payload.
-- `markup.escaping` reads an escaper lexically. A character counts as handled when
-  its entity is in a string literal of the definition, or of a constant that the
-  definition names and the same file defines. Comments, JavaScript regular
-  expressions and Python docstrings do not count. The definition is its first line
-  and the following lines that are blank, indented deeper, only closing brackets,
-  or start with `{`, `)` or `]`, at most 2,000 characters. It ends sooner where its
-  body or statement closes, so what follows on that line does not count. An
-  escaper that builds its entities from character codes, or calls a library such
-  as `html.escape`, is reported as inadequate, because its text does not show what
-  it escapes.
+- `markup.escaping` reads an escaper lexically. A character counts when its entity
+  is in a string of the definition, or of a variable, constant or helper function
+  that it names in the same file. Comments, regular expressions and Python
+  docstrings do not count.
+- A name means the declaration in the innermost block around the use (brace block,
+  or Python `def` or `class`). Several declarations in that block must each handle
+  the character. A map declared inside a function counts only where it is used.
+- What stands in the replacement of `.replace`, `.replaceAll` or `re.sub` counts
+  only for characters its pattern can match, if the file shows that pattern.
+- A definition that only names another, such as `const esc = util.escapeHtml`,
+  stands for every `escapeHtml` definition in the declared sources.
+- A definition ends where its body or statement closes, or where the indented lines
+  end, at most 2,000 characters.
+- Limits. Entities built from character codes or by a library call are not seen.
+  Nor are methods, destructured names, later names in `var a = 1, b = 2`, or a
+  `var` from an inner block, and TypeScript overload signatures count as handling
+  nothing. A character can also count that the escaper never replaces: any use of
+  a name counts, not only a call, a map counts in full when later statements fill it
+  or a local helper function holds it, and `new RegExp` is not examined.
 - `view/esc` and `utils.esc` are looked up as `esc`. Definitions in the file of
   the use come first, otherwise all in the declared sources, and each of them must
   handle the character. Only `function`, `const`, `let`, `var`, `def` and `defun`
