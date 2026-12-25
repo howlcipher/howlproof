@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
+import howlproof.target as target_module
 from howlproof.cli import main
-from howlproof.target import Target
+from howlproof.target import SKIP_DIRS, Target, TargetError, TargetMutatedError
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -152,3 +155,300 @@ def test_target_without_any_file_is_refused(tmp_path, capsys, case):
 
     assert code == 2
     assert "no file" in json.loads(capsys.readouterr().err)["error"]
+
+
+def _repo_with_ignored(root: Path) -> Path:
+    _repository(root, "dist/\nnode_modules/\n__pycache__/\n.venv/\n.mypy_cache/\nextra.txt\n")
+    (root / "app.py").write_text("value = 1\n", encoding="utf-8")
+    _git(root, "add", "app.py")
+    _git(root, "commit", "-m", "app")
+    return root
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected"),
+    [
+        (["."], [".gitignore", "app.py", "dist/out.js"]),
+        ([".git"], [".gitignore", "app.py"]),
+        (["node_modules/pkg"], [".gitignore", "app.py"]),
+        (["dist"], [".gitignore", "app.py", "dist/out.js"]),
+    ],
+)
+def test_include_ignored_skips_skip_dirs(tmp_path, entries, expected):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    (repo / "dist" / "node_modules" / "dep").mkdir(parents=True)
+    (repo / "dist" / "__pycache__").mkdir(parents=True)
+    (repo / "node_modules" / "pkg").mkdir(parents=True)
+    (repo / "dist" / "out.js").write_text("console.log(1)\n", encoding="utf-8")
+    (repo / "dist" / "node_modules" / "dep" / "index.js").write_text("x\n", encoding="utf-8")
+    (repo / "dist" / "__pycache__" / "mod.pyc").write_bytes(b"pyc")
+    (repo / "dist" / ".git").write_text("gitdir: /tmp/elsewhere\n", encoding="utf-8")
+    (repo / "node_modules" / "pkg" / "dep.js").write_text("y\n", encoding="utf-8")
+
+    workspace = tmp_path / "workspace"
+    target = Target.prepare(repo, workspace, include_ignored=entries)
+
+    assert target.names == expected
+    assert all(not (SKIP_DIRS & set(Path(name).parts)) for name in target.names)
+    assert not (workspace / "dist" / "node_modules").exists()
+    assert not (workspace / "dist" / "__pycache__").exists()
+    assert not (workspace / "dist" / ".git").exists()
+    assert not (workspace / "node_modules").exists()
+    assert not (workspace / ".git").exists()
+
+
+@pytest.mark.parametrize("entry", [".", "dist"])
+def test_include_ignored_prunes_skip_dirs_during_walk(tmp_path, monkeypatch, entry):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    for rel in [
+        "dist/keep.js",
+        "dist/node_modules/deep/a.js",
+        "dist/__pycache__/b.pyc",
+        "dist/.venv/lib/c.py",
+        "dist/.mypy_cache/d.json",
+        "node_modules/pkg/nested/e.js",
+    ]:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x\n", encoding="utf-8")
+
+    visited: list[Path] = []
+    real_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited.append(Path(dirpath))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(target_module.os, "walk", recording_walk)
+
+    target = Target.prepare(repo, tmp_path / "workspace", include_ignored=[entry])
+
+    resolved_repo = repo.resolve()
+    assert visited
+    for directory in visited:
+        rel_parts = set(directory.relative_to(resolved_repo).parts)
+        assert not (SKIP_DIRS & rel_parts), f"walked skipped dir: {directory}"
+    assert "dist/keep.js" in target.names
+
+
+def test_include_ignored_enforces_max_files_during_expansion_and_stops_early(tmp_path, monkeypatch):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    for index in range(20):
+        nested = repo / "dist" / f"d{index:02d}"
+        nested.mkdir(parents=True)
+        (nested / "item.txt").write_text(f"{index}\n", encoding="utf-8")
+
+    visited: list[Path] = []
+    real_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited.append(Path(dirpath))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(target_module, "MAX_FILES", 3)
+    monkeypatch.setattr(target_module.os, "walk", recording_walk)
+
+    workspace = tmp_path / "workspace"
+    with pytest.raises(TargetError, match="more than 3"):
+        Target.prepare(repo, workspace, include_ignored=["dist"])
+
+    assert len(visited) < 10
+    assert not workspace.exists()
+
+
+def test_prepare_enforces_combined_max_files_cap(tmp_path, monkeypatch):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    (repo / "b.py").write_text("b = 1\n", encoding="utf-8")
+    _git(repo, "add", "b.py")
+    _git(repo, "commit", "-m", "more tracked")
+    (repo / "dist").mkdir()
+    (repo / "dist" / "x.js").write_text("x\n", encoding="utf-8")
+    (repo / "dist" / "y.js").write_text("y\n", encoding="utf-8")
+
+    monkeypatch.setattr(target_module, "MAX_FILES", 4)
+
+    # 3 discovered (.gitignore, app.py, b.py) + 2 extra = 5 > 4; each individually is <= 4.
+    over_ws = tmp_path / "ws_over"
+    with pytest.raises(TargetError, match="more than 4"):
+        Target.prepare(repo, over_ws, include_ignored=["dist"])
+    assert not over_ws.exists()
+
+    # Exactly at the cap (3 + 1 = 4) passes.
+    exact_ws = tmp_path / "ws_exact"
+    exact = Target.prepare(repo, exact_ws, include_ignored=["dist/x.js"])
+    assert len(exact.names) == 4
+    assert exact_ws.is_dir()
+
+    # Overlapping entries (discovered + duplicate ignored dir/file) are not double counted.
+    (repo / "dist" / "y.js").unlink()
+    overlap_ws = tmp_path / "ws_overlap"
+    overlap = Target.prepare(
+        repo, overlap_ws, include_ignored=["app.py", "dist", "dist/x.js", "dist/x.js"]
+    )
+    assert overlap.names == [".gitignore", "app.py", "b.py", "dist/x.js"]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_message"),
+    [
+        ("empty", None),
+        ("whitespace", None),
+        ("nul_only", "NUL"),
+        ("nul_embedded", "NUL"),
+        ("nul_component", "NUL"),
+        ("absolute_outside", None),
+        ("absolute_inside", None),
+        ("parent_escape", None),
+        ("nested_escape", None),
+        ("symlink_file_outside", None),
+        ("symlink_file_inside", None),
+        ("symlink_dir_outside", None),
+        ("symlink_dir_inside", None),
+        ("symlink_intermediate_dir", None),
+        ("symlink_skip_dir", None),
+        ("symlink_dangling", "symlink"),
+    ],
+)
+def test_include_ignored_refuses_invalid_and_symlink_entries(tmp_path, case, expected_message):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("secret\n", encoding="utf-8")
+
+    real_dir = repo / "real_dir"
+    (real_dir / "nested").mkdir(parents=True)
+    (real_dir / "nested" / "file.txt").write_text("ok\n", encoding="utf-8")
+    (repo / "dist").mkdir()
+    (repo / "dist" / "out.js").write_text("ok\n", encoding="utf-8")
+
+    (repo / "link_file_out").symlink_to(outside_file)
+    (repo / "link_file_in").symlink_to(repo / "app.py")
+    (repo / "link_dir_out").symlink_to(outside_dir)
+    (repo / "link_dir_in").symlink_to(real_dir)
+    (repo / "node_modules").symlink_to(real_dir)
+    (repo / "link_dangling").symlink_to(tmp_path / "missing")
+
+    entry = {
+        "empty": "",
+        "whitespace": "   ",
+        "nul_only": "\x00",
+        "nul_embedded": "a\x00b",
+        "nul_component": "dist/\x00/x",
+        "absolute_outside": str(outside_file),
+        "absolute_inside": str(repo / "dist" / "out.js"),
+        "parent_escape": "../outside/secret.txt",
+        "nested_escape": "dist/../app.py",
+        "symlink_file_outside": "link_file_out",
+        "symlink_file_inside": "link_file_in",
+        "symlink_dir_outside": "link_dir_out",
+        "symlink_dir_inside": "link_dir_in",
+        "symlink_intermediate_dir": "link_dir_in/nested/file.txt",
+        "symlink_skip_dir": "node_modules",
+        "symlink_dangling": "link_dangling",
+    }[case]
+
+    workspace = tmp_path / "workspace"
+    with pytest.raises(TargetError, match=expected_message):
+        Target.prepare(repo, workspace, include_ignored=[entry])
+    assert not workspace.exists()
+
+
+def test_include_ignored_does_not_follow_or_copy_links_inside_directory(tmp_path, monkeypatch):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "out.txt").write_text("outside\n", encoding="utf-8")
+
+    (repo / "dist").mkdir()
+    (repo / "dist" / "real.js").write_text("real\n", encoding="utf-8")
+    (repo / "dist" / "link_inside.js").symlink_to(repo / "app.py")
+    (repo / "dist" / "link_outside.js").symlink_to(outside / "out.txt")
+    (repo / "dist" / "link_subdir").symlink_to(outside)
+
+    visited: list[Path] = []
+    real_walk = os.walk
+
+    def recording_walk(top, *args, **kwargs):
+        for dirpath, dirnames, filenames in real_walk(top, *args, **kwargs):
+            visited.append(Path(dirpath))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(target_module.os, "walk", recording_walk)
+
+    workspace = tmp_path / "workspace"
+    target = Target.prepare(repo, workspace, include_ignored=["dist"])
+
+    assert target.names == [".gitignore", "app.py", "dist/real.js"]
+    assert (workspace / "dist" / "real.js").read_text(encoding="utf-8") == "real\n"
+    assert not (workspace / "dist" / "link_inside.js").exists()
+    assert not (workspace / "dist" / "link_outside.js").exists()
+    assert not (workspace / "dist" / "link_subdir").exists()
+    assert all(directory.name != "link_subdir" for directory in visited)
+
+
+def test_include_ignored_normal_paths_and_symlinked_root_parent_still_work(tmp_path):
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    repo = _repo_with_ignored(real_parent / "repo")
+    (repo / "dist").mkdir()
+    (repo / "dist" / "out.js").write_text("console.log(1)\n", encoding="utf-8")
+    (repo / "extra.txt").write_text("extra\n", encoding="utf-8")
+
+    linked_parent = tmp_path / "linked_parent"
+    linked_parent.symlink_to(real_parent)
+
+    ws1 = tmp_path / "ws1"
+    target = Target.prepare(
+        linked_parent / "repo",
+        ws1,
+        include_ignored=["extra.txt", "./dist/", "missing/output.txt"],
+    )
+    assert target.names == [".gitignore", "app.py", "dist/out.js", "extra.txt"]
+    assert (ws1 / "dist" / "out.js").read_text(encoding="utf-8") == "console.log(1)\n"
+    assert (ws1 / "extra.txt").read_text(encoding="utf-8") == "extra\n"
+    assert target.verify_unchanged() == target.digest_before
+
+    ws2 = tmp_path / "ws2"
+    direct = Target.prepare(repo, ws2, include_ignored=["dist", "dist/out.js"])
+    assert direct.names == [".gitignore", "app.py", "dist/out.js"]
+    assert (ws2 / "dist" / "out.js").is_file()
+    assert direct.verify_unchanged() == direct.digest_before
+
+
+def test_mutation_guard_catches_include_ignored_symlink_swap_and_cap_overflow(
+    tmp_path, monkeypatch
+):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    (repo / "dist").mkdir()
+    (repo / "dist" / "out.js").write_text("same\n", encoding="utf-8")
+
+    target = Target.prepare(repo, tmp_path / "ws_swap", include_ignored=["dist"])
+
+    # Replace dist with a symlink to a copy with identical contents.
+    relocated = tmp_path / "relocated_dist"
+    shutil.move(str(repo / "dist"), str(relocated))
+    (repo / "dist").symlink_to(relocated)
+
+    with pytest.raises(TargetMutatedError, match="symlink"):
+        target.verify_unchanged()
+    changed = target.changed_paths()
+    assert changed
+    assert "symlink" in changed[0]
+
+    # Restore a real directory and trigger MAX_FILES overflow after prepare().
+    (repo / "dist").unlink()
+    shutil.move(str(relocated), str(repo / "dist"))
+    monkeypatch.setattr(target_module, "MAX_FILES", 3)
+
+    capped = Target.prepare(repo, tmp_path / "ws_cap", include_ignored=["dist"])
+    for index in range(4):
+        (repo / "dist" / f"extra_{index}.js").write_text("x\n", encoding="utf-8")
+
+    with pytest.raises(TargetMutatedError, match="more than 3"):
+        capped.verify_unchanged()
+    cap_changed = capped.changed_paths()
+    assert cap_changed
+    assert "more than 3" in cap_changed[0]

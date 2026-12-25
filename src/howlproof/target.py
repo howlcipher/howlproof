@@ -162,6 +162,8 @@ class Target:
         discovered, is_git = cls._discover(root, is_git)
         extra = cls._expand_ignored(root, include_ignored)
         names = sorted(set(discovered) | set(extra))
+        if len(names) > MAX_FILES:
+            raise TargetError(f"target holds more than {MAX_FILES} files; narrow the target")
         if not any((root / n).is_file() and not (root / n).is_symlink() for n in names):
             raise TargetError(
                 f"no file was found in the target, so every check would pass vacuously: {root}"
@@ -209,18 +211,48 @@ class Target:
     @staticmethod
     def _expand_ignored(root: Path, include_ignored: Sequence[str]) -> list[str]:
         """Named build outputs a target gitignores but an evaluation genuinely needs."""
-        found: list[str] = []
+        found: set[str] = set()
         for entry in include_ignored:
-            candidate = (root / entry).resolve()
-            if root not in candidate.parents and candidate != root:
+            if not entry or not entry.strip():
+                raise TargetError(f"include_ignored entry must not be empty: {entry!r}")
+            if "\x00" in entry:
+                raise TargetError(f"include_ignored entry must not contain a NUL byte: {entry!r}")
+            relative = Path(entry)
+            if relative.is_absolute() or ".." in relative.parts:
                 raise TargetError(f"include_ignored escapes the target: {entry}")
+            candidate = root
+            for part in relative.parts:
+                candidate = candidate / part
+                if candidate.is_symlink():
+                    raise TargetError(f"include_ignored must not traverse symlinks: {entry}")
+            if SKIP_DIRS & set(relative.parts):
+                continue
             if candidate.is_file():
-                found.append(str(candidate.relative_to(root)))
+                found.add(str(candidate.relative_to(root)))
+                if len(found) > MAX_FILES:
+                    raise TargetError(
+                        f"target holds more than {MAX_FILES} files; narrow the target"
+                    )
             elif candidate.is_dir():
-                for path in sorted(candidate.rglob("*")):
-                    if path.is_file() and not path.is_symlink():
-                        found.append(str(path.relative_to(root)))
-        return found
+                for dirpath, dirnames, filenames in os.walk(candidate, followlinks=False):
+                    current_dir = Path(dirpath)
+                    dirnames[:] = sorted(
+                        d
+                        for d in dirnames
+                        if d not in SKIP_DIRS and not (current_dir / d).is_symlink()
+                    )
+                    for filename in sorted(filenames):
+                        if filename in SKIP_DIRS:
+                            continue
+                        path = current_dir / filename
+                        if path.is_symlink() or not path.is_file():
+                            continue
+                        found.add(str(path.relative_to(root)))
+                        if len(found) > MAX_FILES:
+                            raise TargetError(
+                                f"target holds more than {MAX_FILES} files; narrow the target"
+                            )
+        return sorted(found)
 
     @staticmethod
     def _materialise(root: Path, workspace: Path, names: Sequence[str]) -> list[str]:
@@ -346,9 +378,11 @@ class Target:
         writes a new file into the artifact would leave every recorded hash intact.
         """
         self.digest_after = tree_digest(self.root, self.names)
-        added, removed = self._set_difference()
-        if self.digest_after != self.digest_before or added or removed:
+        added, removed, refused = self._set_difference()
+        if self.digest_after != self.digest_before or added or removed or refused:
             detail = ""
+            if refused:
+                detail += f" {refused.rstrip('.')}."
             if added:
                 detail += f" Added: {', '.join(added[:10])}."
             if removed:
@@ -359,19 +393,21 @@ class Target:
             )
         return self.digest_after
 
-    def _set_difference(self) -> tuple[list[str], list[str]]:
+    def _set_difference(self) -> tuple[list[str], list[str], str]:
         try:
             discovered, _ = self._discover(self.root, self.is_git)
-        except TargetError:
-            return [], []
-        current = set(discovered) | set(self._expand_ignored(self.root, self.include_ignored))
+            extra = self._expand_ignored(self.root, self.include_ignored)
+        except TargetError as exc:
+            return [], [], str(exc)
+        current = set(discovered) | set(extra)
         recorded = set(self.names)
-        return sorted(current - recorded), sorted(recorded - current)
+        return sorted(current - recorded), sorted(recorded - current), ""
 
     def changed_paths(self) -> list[str]:
         """Which paths differ from the recorded state, for an integrity finding's evidence."""
-        added, removed = self._set_difference()
-        changed = [f"{name} (added)" for name in added]
+        added, removed, refused = self._set_difference()
+        changed = [refused] if refused else []
+        changed += [f"{name} (added)" for name in added]
         changed += [f"{name} (removed)" for name in removed]
         for name in self.names:
             source = self.root / name
