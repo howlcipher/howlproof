@@ -937,14 +937,25 @@ trusted public keys independently of received evidence. OpenSSH `ssh-keygen`
 with SSH signature support is required. Signing never selects an ambient key;
 protected keys need an already-authorized SSH agent. Interactive prompts are
 disabled and operations have a 30-second deadline. Output must be a new file
-outside the bundle and evaluated target; signatures do not alter sealed bundles.
+outside the bundle and evaluated target (checked against both `result.json` and
+`target.json`); signatures do not alter sealed bundles. The signing key,
+signature and allowed-signers inputs must be existing regular files (symlinks to
+them and symlinked parent directories are allowed), so directories, FIFOs and
+process substitution such as `<(...)` are refused. The bundle `manifest.json`
+must be a regular non-symlink file of at most 16 MiB, signatures are bounded to
+64,000 bytes, and signer identities cannot be blank, start with `-`, or contain
+control characters.
 
 Verification checks both bundle integrity and the signature in the
 `howlproof-evidence` namespace. Exit 0 authenticates the recorded evidence; the
 JSON still carries its original advisory verdict. It does not establish that
 an old run describes today's target, detector accuracy, or permission to promote.
-Invalid signatures return 4; missing/invalid input follows the usual CLI errors.
-Key issuance, revocation and allowed-signers maintenance belong to the consumer.
+Invalid signatures, invalid identities, outputs inside the bundle or target, and
+missing or non-regular key, signature or allowed-signers files return 4
+(`SignatureError`, including a missing signature file, which previously exited
+2). A missing, symlinked, non-regular, oversized or tampered manifest returns 2,
+as does an existing output file or symlink. Key issuance, revocation and
+allowed-signers maintenance belong to the consumer.
 
 For authenticated Plane ingestion, pass `--signature`, `--allowed-signers` and
 `--identity` together to `howlproof plane`. Authentication must succeed before
