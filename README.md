@@ -159,7 +159,12 @@ erase another evaluation or an accepted risk. New identifiers are unique across
 artifacts within an evidence root. Existing identifiers are preserved; ambiguous
 legacy IDs are refused rather than silently attributed to the first artifact.
 Ledger writes currently require a local POSIX filesystem with working file locks;
-Windows and network filesystem durability are not established.
+Windows and network filesystem durability are not established. Both `ledger.json`
+and `ledger.lock` must be regular files (final-component symlinks, directories,
+FIFOs and other non-regular files are refused), ledger reads and writes are limited
+to 16 MiB of UTF-8 JSON, non-finite numbers (`NaN`, `Infinity`, `-Infinity` and
+overflowing literals) are rejected, and data that cannot be serialized as JSON is
+refused with `LedgerError` while leaving any prior ledger intact.
 
 `CONFIRMED` confidence is reserved for findings whose defect was directly
 observed, and the model refuses to construct one without a recorded reproduction.

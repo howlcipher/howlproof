@@ -7,8 +7,11 @@ from a fingerprint; the readable HP-SEC-0041 number is assigned once and kept.
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
+import stat
 import tempfile
 import time
 from collections.abc import Iterator
@@ -22,6 +25,8 @@ from howlproof.model import ADVERSARY_CODE, Finding, FindingState
 LEDGER_SCHEMA = "howlproof.ledger/v1"
 LEDGER_NAME = "ledger.json"
 LOCK_TIMEOUT = 10.0
+MAX_LEDGER_BYTES = 16 * 1024 * 1024
+_READ_CHUNK_BYTES = 65536
 #: Finding fields that later code compares, sorts or joins as text.
 _TEXT_FIELDS = (
     "state",
@@ -47,14 +52,10 @@ class Ledger:
     @classmethod
     def open(cls, evidence_root: Path) -> Ledger:
         path = evidence_root.resolve() / LEDGER_NAME
-        if path.is_symlink():
-            raise LedgerError("ledger must not be a symlink")
-        if not path.is_file():
+        raw = _read_ledger_bytes(path)
+        if raw is None:
             return cls(path, {"schema": LEDGER_SCHEMA, "artifacts": {}})
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError, RecursionError) as error:
-            raise LedgerError("ledger is not readable JSON") from error
+        data = _parse_ledger(raw)
         if not isinstance(data, dict):
             raise LedgerError("ledger must be an object")
         if data.get("schema") != LEDGER_SCHEMA:
@@ -75,10 +76,19 @@ class Ledger:
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self.path.with_suffix(".lock")
+        lock_flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
         try:
-            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            descriptor = os.open(lock_path, lock_flags, 0o600)
         except OSError as error:
             raise LedgerError("cannot safely open the ledger lock") from error
+        try:
+            is_regular = stat.S_ISREG(os.fstat(descriptor).st_mode)
+        except OSError as error:
+            os.close(descriptor)
+            raise LedgerError("ledger lock must be a regular file") from error
+        if not is_regular:
+            os.close(descriptor)
+            raise LedgerError("ledger lock must be a regular file")
         with os.fdopen(descriptor, "a") as lock:
             deadline = time.monotonic() + LOCK_TIMEOUT
             while True:
@@ -94,11 +104,20 @@ class Ledger:
             self._write_atomic()
 
     def _write_atomic(self) -> None:
+        try:
+            payload = (
+                json.dumps(self.data, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            ).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as error:
+            raise LedgerError("ledger cannot be serialized as valid JSON") from error
+        limit = MAX_LEDGER_BYTES
+        if len(payload) > limit:
+            raise LedgerError(f"ledger exceeds maximum size of {limit} bytes")
         descriptor, name = tempfile.mkstemp(prefix=".ledger-", dir=self.path.parent)
         temporary = Path(name)
         try:
-            with os.fdopen(descriptor, "w") as stream:
-                stream.write(json.dumps(self.data, indent=2, sort_keys=True) + "\n")
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)
@@ -250,6 +269,83 @@ class Ledger:
             for fingerprint, known in record.get("findings", {}).items():
                 rows.append({"artifact": name, "fingerprint": fingerprint, **known})
         return sorted(rows, key=lambda row: row["id"])
+
+
+def _read_ledger_bytes(path: Path) -> bytes | None:
+    """Open and read a regular ledger file without following symlinks or blocking."""
+    try:
+        is_link = path.is_symlink()
+    except OSError as error:
+        raise LedgerError("ledger could not be opened") from error
+    if is_link:
+        raise LedgerError("ledger must not be a symlink")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except IsADirectoryError as error:
+        raise LedgerError("ledger must be a regular file") from error
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise LedgerError("ledger must not be a symlink") from error
+        raise LedgerError("ledger could not be opened") from error
+
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError as error:
+            raise LedgerError("ledger could not be read") from error
+        if not stat.S_ISREG(info.st_mode):
+            raise LedgerError("ledger must be a regular file")
+        limit = MAX_LEDGER_BYTES
+        if info.st_size > limit:
+            raise LedgerError(f"ledger exceeds maximum size of {limit} bytes")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(fd, min(_READ_CHUNK_BYTES, limit + 1 - total))
+            except OSError as error:
+                raise LedgerError("ledger could not be read") from error
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise LedgerError(f"ledger exceeds maximum size of {limit} bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise LedgerError(f"ledger contains non-finite number: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise LedgerError(f"ledger contains non-finite number: {token}")
+    return value
+
+
+def _parse_ledger(raw: bytes) -> Any:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise LedgerError("ledger is not valid UTF-8") from error
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
+        )
+    except LedgerError:
+        raise
+    except (ValueError, RecursionError) as error:
+        raise LedgerError("ledger is not readable JSON") from error
 
 
 def _check_artifact(name: str, record: Any) -> None:
