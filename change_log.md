@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Harden recorded reproduction replay and fix verification. `replay` now validates
+recorded findings, steps, payloads and expectations before running anything, catches
+workspace path escapes, invalid regular expressions, missing or timed-out commands
+and failed HTTP requests cleanly, and returns `NOT_SUPPORTED` whenever any step is
+malformed or cannot be evaluated rather than crashing or masking the failure. An HTTP
+request that got no usable answer no longer counts for or against a defect, and
+`verify-fix` refuses a finding that lacks a non-empty string fingerprint.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the
