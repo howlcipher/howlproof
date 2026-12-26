@@ -334,7 +334,6 @@ def test_missing_corpus_raises_file_not_found(tmp_path):
             b'{"schema_version": 1, "name": "fixture", "cases": [], "x": -Infinity}',
             "JSON constant",
         ),
-        (b'{"":' * 25_000 + b"1" + b"}" * 25_000, "valid JSON"),
         (b"[]", "JSON object"),
         (b'"fixture"', "JSON object"),
         (b"null", "JSON object"),
@@ -346,6 +345,23 @@ def test_invalid_corpus_content_raises_value_error(tmp_path, payload, match):
     with pytest.raises(ValueError, match=match) as exc_info:
         read_corpus(path)
     assert not isinstance(exc_info.value, ValidationError)
+
+
+def test_json_recursion_error_is_reported_as_invalid_json(tmp_path, monkeypatch):
+    # Whether deep nesting exhausts the decoder depends on the Python version,
+    # so raise the error directly instead of relying on a nesting depth.
+    path, _ = paired_manifest(tmp_path)
+
+    def exhausted(*_args, **_kwargs):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(calibration_module.json, "loads", exhausted)
+        with pytest.raises(ValueError, match="valid JSON") as exc_info:
+            read_corpus(path)
+
+    assert not isinstance(exc_info.value, ValidationError)
+    assert isinstance(exc_info.value.__cause__, RecursionError)
 
 
 def test_case_target_with_nul_byte_is_rejected(tmp_path):
