@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Harden `publication.manifest.consistency` and `publication.package.integrity` against
+malformed manifests, unsafe paths, and malformed images. Unparseable, non-object,
+non-finite, deeply nested, or unreadable `MANIFEST.json` files and malformed entries,
+sizes, or SHA-256 values are now reported as failures instead of ending the check with
+an error; unsafe manifest paths are rejected before disk lookup rather than rewritten;
+and JPEG/PNG dimension parsing handles fill bytes and standalone markers while rejecting
+invalid segment lengths and zero dimensions.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the

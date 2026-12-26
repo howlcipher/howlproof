@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import re
 import struct
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from howlproof.model import (
@@ -20,6 +22,8 @@ from howlproof.registry import Context, Evaluator, Outcome
 REQUIRED_ROOT_FILES = ("MANIFEST.json", "SUMMARY.md", "README.md")
 MIN_IMAGE_WIDTH = 1200
 MIN_IMAGE_HEIGHT = 675
+_JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7})
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def _parse_image_dimensions(data: bytes) -> tuple[int, int] | None:
@@ -27,34 +31,86 @@ def _parse_image_dimensions(data: bytes) -> tuple[int, int] | None:
     if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n"):
         if data[12:16] == b"IHDR":
             width, height = struct.unpack(">II", data[16:24])
+            if width == 0 or height == 0:
+                return None
             return width, height
-    elif len(data) >= 4 and data.startswith(b"\xff\xd8"):
+        return None
+    if len(data) >= 4 and data.startswith(b"\xff\xd8"):
         offset = 2
-        while offset < len(data) - 9:
-            if offset + 4 > len(data):
-                break
-            marker = data[offset : offset + 2]
-            if marker[0] != 0xFF:
-                break
-            if marker in (b"\xff\xd9", b"\xff\xda"):
-                break
-            try:
-                (length,) = struct.unpack(">H", data[offset + 2 : offset + 4])
-            except struct.error:
-                break
-            if marker in (
-                b"\xff\xc0",
-                b"\xff\xc1",
-                b"\xff\xc2",
-                b"\xff\xc3",
-                b"\xff\xc5",
-                b"\xff\xc6",
-                b"\xff\xc7",
-            ) and offset + 4 + 5 <= len(data):
-                _, height, width = struct.unpack(">BHH", data[offset + 4 : offset + 9])
+        total = len(data)
+        while offset < total:
+            if data[offset] != 0xFF:
+                return None
+            while offset < total and data[offset] == 0xFF:
+                offset += 1
+            if offset >= total:
+                return None
+            marker = data[offset]
+            offset += 1
+            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                continue
+            if marker in (0x00, 0xD8, 0xD9, 0xDA):
+                return None
+            if offset + 2 > total:
+                return None
+            (length,) = struct.unpack(">H", data[offset : offset + 2])
+            if length < 2 or offset + length > total:
+                return None
+            if marker in _JPEG_SOF_MARKERS:
+                if length < 7:
+                    return None
+                _, height, width = struct.unpack(">BHH", data[offset + 2 : offset + 7])
+                if width == 0 or height == 0:
+                    return None
                 return width, height
-            offset += 2 + length
+            offset += length
     return None
+
+
+def _loads_strict_json(raw: str) -> Any:
+    """Parse JSON while rejecting non-finite numbers and excessive nesting."""
+
+    def no_special_float(token: str) -> Any:
+        raise ValueError(f"unsupported JSON number token: {token}")
+
+    def finite_float(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite JSON float: {token}")
+        return value
+
+    try:
+        return json.loads(
+            raw,
+            parse_constant=no_special_float,
+            parse_float=finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON exceeds maximum nesting depth") from exc
+
+
+def _normalize_manifest_path(raw: str) -> str | None:
+    """Normalize a manifest-declared relative POSIX path, or return None if unsafe."""
+    if "\\" in raw or "\x00" in raw:
+        return None
+    try:
+        raw.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    path = PurePosixPath(raw)
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        return None
+    return str(path)
+
+
+def _shown(value: Any, limit: int = 120) -> str:
+    """Format a manifest value concisely for discrepancy messages."""
+    if isinstance(value, (dict, list, tuple, set)):
+        return type(value).__name__
+    rendered = repr(value)
+    if len(rendered) > limit:
+        return rendered[: limit - 3] + "..."
+    return rendered
 
 
 class PublicationPackageIntegrity(Evaluator):
@@ -243,91 +299,163 @@ class PublicationManifestConsistency(Evaluator):
             return True, ""
         return False, "MANIFEST.json is absent"
 
+    def _invalid_manifest_outcome(self, reason: str, raw_manifest: str) -> Outcome:
+        return Outcome(
+            checks=[
+                self.failed(
+                    f"MANIFEST.json cannot be parsed: {reason}",
+                    "requires valid JSON MANIFEST.json",
+                )
+            ],
+            findings=[
+                self.finding(
+                    title="MANIFEST.json is unparseable",
+                    category="correctness",
+                    severity=Severity.BLOCKER,
+                    confidence=Confidence.CONFIRMED,
+                    summary=reason,
+                    evidence=raw_manifest[:1000] or reason,
+                    remediation="Generate a valid JSON manifest.",
+                    rule="publication.manifest.invalid_json",
+                    reproduction=Reproduction(
+                        summary="Parse MANIFEST.json.",
+                        steps=[
+                            ReproductionStep(
+                                description="Parse MANIFEST.json as JSON",
+                                kind="file_probe",
+                                payload={"path": "MANIFEST.json"},
+                                expect={"valid_json": False},
+                            )
+                        ],
+                    ),
+                )
+            ],
+        )
+
     def evaluate(self, context: Context) -> Outcome:
+        raw_manifest = ""
         try:
             raw_manifest = context.target.read_text("MANIFEST.json")
-            manifest_data = json.loads(raw_manifest)
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-            return Outcome(
-                checks=[
-                    self.failed(
-                        f"MANIFEST.json cannot be parsed: {exc}",
-                        "requires valid JSON MANIFEST.json",
-                    )
-                ],
-                findings=[
-                    self.finding(
-                        title="MANIFEST.json is unparseable",
-                        category="correctness",
-                        severity=Severity.BLOCKER,
-                        confidence=Confidence.CONFIRMED,
-                        summary=str(exc),
-                        evidence=context.target.read_text("MANIFEST.json", limit=1000),
-                        remediation="Generate a valid JSON manifest.",
-                        rule="publication.manifest.invalid_json",
-                        reproduction=Reproduction(
-                            summary="Parse MANIFEST.json.",
-                            steps=[
-                                ReproductionStep(
-                                    description="Parse MANIFEST.json as JSON",
-                                    kind="file_probe",
-                                    payload={"path": "MANIFEST.json"},
-                                    expect={"valid_json": False},
-                                )
-                            ],
-                        ),
-                    )
-                ],
+            manifest_data = _loads_strict_json(raw_manifest)
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            return self._invalid_manifest_outcome(str(exc), raw_manifest)
+        if not isinstance(manifest_data, dict):
+            return self._invalid_manifest_outcome(
+                f"MANIFEST.json must be a JSON object, got {type(manifest_data).__name__}",
+                raw_manifest,
             )
 
-        # Normalize manifest entries to dict: path -> {size, sha256}
-        declared_files: dict[str, dict[str, Any]] = {}
-        files_entry = manifest_data.get("files", [])
-        if isinstance(files_entry, list):
-            for item in files_entry:
-                if isinstance(item, dict) and "path" in item:
-                    declared_files[item["path"]] = item
-        elif isinstance(files_entry, dict):
-            for path_key, item in files_entry.items():
-                if isinstance(item, dict):
-                    declared_files[path_key] = item
-                else:
-                    declared_files[path_key] = {"sha256": str(item)}
-
         discrepancies: list[str] = []
+        declared_entries: list[tuple[str, dict[str, Any]]] = []
+        declared_count = 0
+
+        if "files" not in manifest_data:
+            files_entry: Any = []
+        else:
+            files_entry = manifest_data["files"]
+
+        if isinstance(files_entry, list):
+            declared_count = len(files_entry)
+            for index, item in enumerate(files_entry):
+                if not isinstance(item, dict):
+                    discrepancies.append(
+                        f"malformed manifest entry at index {index}: "
+                        f"expected object, got {_shown(item)}"
+                    )
+                    continue
+                raw_path = item.get("path")
+                if not isinstance(raw_path, str):
+                    discrepancies.append(
+                        f"malformed manifest entry at index {index}: "
+                        f"missing or non-string path ({_shown(raw_path)})"
+                    )
+                    continue
+                norm_path = _normalize_manifest_path(raw_path)
+                if norm_path is None:
+                    discrepancies.append(
+                        f"unsafe manifest path at index {index}: {_shown(raw_path)}"
+                    )
+                    continue
+                declared_entries.append((norm_path, item))
+        elif isinstance(files_entry, dict):
+            declared_count = len(files_entry)
+            for path_key, item in files_entry.items():
+                norm_path = (
+                    _normalize_manifest_path(path_key) if isinstance(path_key, str) else None
+                )
+                if norm_path is None:
+                    discrepancies.append(f"unsafe manifest path: {_shown(path_key)}")
+                    continue
+                if isinstance(item, dict):
+                    declared_entries.append((norm_path, item))
+                elif isinstance(item, str):
+                    declared_entries.append((norm_path, {"sha256": item}))
+                else:
+                    discrepancies.append(
+                        f"malformed manifest entry for {norm_path}: "
+                        f"expected object or sha256 string, got {_shown(item)}"
+                    )
+        else:
+            discrepancies.append(
+                f"manifest 'files' field must be a list or object, got {_shown(files_entry)}"
+            )
+
         observed_results: dict[str, Any] = {
-            "declared_count": len(declared_files),
+            "declared_count": declared_count,
             "verified_count": 0,
             "mismatches": [],
         }
 
         # Check declared files
-        for rel_path, meta in declared_files.items():
-            norm_path = rel_path.lstrip("./")
-            if not context.target.exists(norm_path):
-                discrepancies.append(f"declared file missing on disk: {norm_path}")
+        for norm_path, meta in declared_entries:
+            file_ok = True
+            display_path = norm_path if len(norm_path) <= 200 else _shown(norm_path)
+            try:
+                if not context.target.exists(norm_path):
+                    discrepancies.append(f"declared file missing on disk: {display_path}")
+                    continue
+                content = context.target.read_bytes(norm_path)
+            except OSError as exc:
+                discrepancies.append(f"declared file cannot be read: {display_path} ({exc})")
                 continue
 
-            content = context.target.read_bytes(norm_path)
             actual_size = len(content)
             actual_sha = hashlib.sha256(content).hexdigest()
 
             expected_size = meta.get("size_bytes", meta.get("size"))
             expected_sha = meta.get("sha256")
 
-            if expected_size is not None and int(expected_size) != actual_size:
-                discrepancies.append(
-                    f"size mismatch for {norm_path}: expected {expected_size}, got {actual_size}"
-                )
-            if expected_sha and expected_sha.lower() != actual_sha.lower():
-                discrepancies.append(
-                    f"sha256 mismatch for {norm_path}: expected {expected_sha}, got {actual_sha}"
-                )
+            if expected_size is not None:
+                if type(expected_size) is not int or expected_size < 0:
+                    discrepancies.append(
+                        f"invalid declared size for {display_path}: {_shown(expected_size)}"
+                    )
+                    file_ok = False
+                elif expected_size != actual_size:
+                    discrepancies.append(
+                        f"size mismatch for {display_path}: "
+                        f"expected {expected_size}, got {actual_size}"
+                    )
+                    file_ok = False
 
-            if not discrepancies or norm_path not in discrepancies[-1]:
+            if expected_sha is not None:
+                if not isinstance(expected_sha, str) or not _SHA256_HEX_RE.fullmatch(expected_sha):
+                    discrepancies.append(
+                        f"invalid declared sha256 for {display_path}: {_shown(expected_sha)}"
+                    )
+                    file_ok = False
+                elif expected_sha.lower() != actual_sha.lower():
+                    discrepancies.append(
+                        f"sha256 mismatch for {display_path}: "
+                        f"expected {expected_sha}, got {actual_sha}"
+                    )
+                    file_ok = False
+
+            if file_ok:
                 observed_results["verified_count"] += 1
 
         # Check for untracked content files
+        declared_paths = {norm_path for norm_path, _ in declared_entries}
         ignored_names = {
             "MANIFEST.json",
             ".howlproof.json",
@@ -337,8 +465,7 @@ class PublicationManifestConsistency(Evaluator):
         untracked = [
             n
             for n in context.target.names
-            if n not in declared_files
-            and n.lstrip("./") not in declared_files
+            if str(PurePosixPath(n)) not in declared_paths
             and Path(n).name not in ignored_names
             and not n.startswith(".")
         ]
@@ -395,7 +522,7 @@ class PublicationManifestConsistency(Evaluator):
         return Outcome(
             checks=[
                 self.verified(
-                    f"all {len(declared_files)} manifest entries match disk files and "
+                    f"all {declared_count} manifest entries match disk files and "
                     "SHA-256 digests exactly",
                     limitation,
                     evidence_refs=[ref],
