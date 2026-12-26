@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Bound local HTTP probe responses and tighten request validation. `request()` now caps
+both normal and `HTTPError` response bodies at 2 MiB (`MAX_RESPONSE_BYTES`) without
+reading past the limit, closes `HTTPError` streams cleanly, still raises
+`http.client.IncompleteRead` when a shorter body ends before its declared
+`Content-Length`, and marks oversized bodies with `HttpResponse.truncated` (included
+in `to_dict()` only when true). Before opening a connection, `request()` refuses
+non-numeric, boolean, non-finite or non-positive timeouts, non-empty paths that do not
+start with `/`, `?` or `#`, CR, LF or NUL bytes in the base URL, method, path or
+headers (including `Content-Type`), and invalid or zero ports. `port_is_free()`
+validates ports the same way and checks both `127.0.0.1` and `::1` for `localhost`,
+tolerating hosts without IPv6 support so an IPv6-only listener is not reported free.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the

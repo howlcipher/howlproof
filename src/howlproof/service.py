@@ -7,7 +7,9 @@ surface rather than quietly treated as nothing to test.
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import secrets
 import socket
@@ -19,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Thread
 from typing import IO, TYPE_CHECKING, Any, Self
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from howlproof.listeners import Owner, listener_owner, marked_processes
 from howlproof.process import stop, stop_detached
@@ -29,6 +31,9 @@ if TYPE_CHECKING:  # pragma: no cover - import cycle only matters for type check
     from howlproof.registry import Context
 
 DEFAULT_HTTP_TIMEOUT = 15
+#: Upper bound on an HTTP response body read from an artifact under evaluation.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_FORBIDDEN_HTTP_CHARS = ("\r", "\n", "\x00")
 
 #: Requests only ever reach an artifact this evaluation started on this machine.
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -52,6 +57,7 @@ class HttpResponse:
     headers: dict[str, str]
     elapsed_ms: int
     error: str = ""
+    truncated: bool = False
 
     def json(self) -> Any:
         try:
@@ -60,13 +66,45 @@ class HttpResponse:
             return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "status": self.status,
             "elapsed_ms": self.elapsed_ms,
             "headers": self.headers,
             "body": self.body[:20_000],
             "error": self.error,
         }
+        if self.truncated:
+            result["truncated"] = True
+        return result
+
+
+def _read_bounded(stream: Any, limit: int = MAX_RESPONSE_BYTES) -> tuple[str, bool]:
+    data = stream.read(limit + 1)
+    truncated = len(data) > limit
+    if not truncated:
+        remaining = getattr(stream, "length", None)
+        if remaining is None and hasattr(stream, "fp"):
+            remaining = getattr(stream.fp, "length", None)
+        if isinstance(remaining, int) and not isinstance(remaining, bool) and remaining > 0:
+            raise http.client.IncompleteRead(data, remaining)
+    return data[:limit].decode("utf-8", errors="replace"), truncated
+
+
+def _checked_port(parts: SplitResult, url: str) -> int:
+    try:
+        port = parts.port
+    except ValueError as error:
+        raise ValueError(f"invalid port in URL {url!r}: {error}") from error
+    if port is None:
+        return 80
+    if port <= 0:
+        raise ValueError(f"invalid port in URL {url!r}: port must be between 1 and 65535")
+    return port
+
+
+def _validate_http_text(value: Any, label: str) -> None:
+    if not isinstance(value, str) or any(ch in value for ch in _FORBIDDEN_HTTP_CHARS):
+        raise ValueError(f"invalid HTTP {label}: {value!r}")
 
 
 def request(
@@ -75,17 +113,31 @@ def request(
     path: str,
     body: Any = None,
     headers: dict[str, str] | None = None,
-    timeout: int = DEFAULT_HTTP_TIMEOUT,
+    timeout: float = DEFAULT_HTTP_TIMEOUT,
     raw_body: bytes | None = None,
     content_type: str = "application/json",
 ) -> HttpResponse:
     """One HTTP call against the artifact under evaluation, never following redirects."""
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not (0 < timeout < math.inf)
+    ):
+        raise ValueError(f"invalid HTTP timeout: {timeout!r}; expected a positive finite number")
+    _validate_http_text(base_url, "base_url")
+    _validate_http_text(method, "method")
+    _validate_http_text(path, "path")
+    if path and not path.startswith(("/", "?", "#")):
+        raise ValueError(f"invalid HTTP path {path!r}: must be empty or start with '/', '?' or '#'")
     url = base_url.rstrip("/") + path
     payload = raw_body
     if payload is None and body is not None:
         payload = json.dumps(body).encode()
     sent_headers = {"Content-Type": content_type} if payload is not None else {}
     sent_headers.update(headers or {})
+    for header_name, header_value in sent_headers.items():
+        _validate_http_text(header_name, "header name")
+        _validate_http_text(header_value, "header value")
     parts = urlsplit(url)
     if (
         parts.scheme != "http"
@@ -97,27 +149,33 @@ def request(
             f"refusing to send an evaluation request outside this machine: {url}. "
             "HowlProof attacks artifacts the operator started locally, not remote hosts."
         )
+    _checked_port(parts, url)
     call = urllib.request.Request(url, data=payload, headers=sent_headers, method=method)
     started = time.monotonic()
     try:
         # Ignore ambient proxies and return redirects as evidence without following them.
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         with opener.open(call, timeout=timeout) as response:  # nosec B310
-            content = response.read().decode("utf-8", errors="replace")
+            content, truncated = _read_bounded(response)
             return HttpResponse(
                 status=response.status,
                 body=content,
                 headers=dict(response.headers.items()),
                 elapsed_ms=int((time.monotonic() - started) * 1000),
+                truncated=truncated,
             )
     except urllib.error.HTTPError as error:
-        content = error.read().decode("utf-8", errors="replace")
-        return HttpResponse(
-            status=error.code,
-            body=content,
-            headers=dict(error.headers.items()) if error.headers else {},
-            elapsed_ms=int((time.monotonic() - started) * 1000),
-        )
+        try:
+            content, truncated = _read_bounded(error)
+            return HttpResponse(
+                status=error.code,
+                body=content,
+                headers=dict(error.headers.items()) if error.headers else {},
+                elapsed_ms=int((time.monotonic() - started) * 1000),
+                truncated=truncated,
+            )
+        finally:
+            error.close()
     except (urllib.error.URLError, OSError, ValueError) as error:
         return HttpResponse(
             status=0,
@@ -131,13 +189,16 @@ def request(
 def port_is_free(base_url: str) -> bool:
     parts = urlsplit(base_url)
     host = parts.hostname or "127.0.0.1"
-    port = parts.port or 80
-    # Every address of the host is tried: `localhost` can lead to ::1 as well as 127.0.0.1.
-    try:
-        with socket.create_connection((host, port), timeout=2):
-            return False
-    except OSError:
-        return True
+    port = _checked_port(parts, base_url)
+    # Check both IPv4 and IPv6 loopback for `localhost` so an IPv6-only listener is caught.
+    hosts = ("127.0.0.1", "::1") if host == "localhost" else (host,)
+    for target in hosts:
+        try:
+            with socket.create_connection((target, port), timeout=2):
+                return False
+        except OSError:
+            continue
+    return True
 
 
 class ServiceRunner:
