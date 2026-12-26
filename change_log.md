@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Harden detached SSH attestation manifest reading and input validation in
+`howlproof.attestation`. Reading `manifest.json` now opens the file with
+`O_RDONLY`, `O_NOFOLLOW` and `O_NONBLOCK`, verifies `S_ISREG` and a 16 MiB size
+bound before and after `Bundle.load`, and raises `BundleError` on missing,
+symlinked, directory, FIFO, unreadable or oversized manifests instead of
+following symlinks, blocking on FIFOs or leaking raw `OSError`. `sign` validates
+the signing key as an existing regular file (following symlinks, without reading
+key bytes) before invoking `ssh-keygen`, checks output containment against both
+`result.json` and `target.json` target roots, and rejects malformed target
+metadata with `SignatureError`. `verify` rejects control characters (including
+NUL, `\n` and `\r`) in the signer identity alongside blank and leading `-`
+values before any file access, reads the signature through a bounded regular-file
+check at the 64,000-byte limit, and verifies the allowed-signers file is an
+existing regular file (following symlinks). On the CLI, a missing signature file
+now exits `4` (`SignatureError`) instead of `2`, while a bad manifest still
+exits `2`.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the
