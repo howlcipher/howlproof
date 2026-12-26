@@ -354,22 +354,48 @@ def test_write_atomic_refuses_non_finite_values_and_preserves_prior_ledger(tmp_p
     assert list(tmp_path.glob(".ledger-*")) == []
 
 
-def test_write_atomic_refuses_deeply_nested_data_and_preserves_prior_ledger(tmp_path):
+def _circular_list() -> list[Any]:
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    return cyclic
+
+
+@pytest.mark.parametrize(
+    ("make_value", "cause"),
+    [(_circular_list, ValueError), (object, TypeError)],
+    ids=["circular-reference", "unserializable-object"],
+)
+def test_write_atomic_refuses_unserializable_data_and_preserves_prior_ledger(
+    tmp_path, make_value, cause
+):
     ledger = Ledger.open(tmp_path)
     ledger.assign("fixture", _make_finding("one"), "run-1", "sha")
     before = (tmp_path / "ledger.json").read_bytes()
 
-    nested: list[Any] = []
-    cursor = nested
-    for _ in range(2_000):
-        nxt: list[Any] = []
-        cursor.append(nxt)
-        cursor = nxt
-    ledger.data["nested"] = nested
-
+    ledger.data["bad"] = make_value()
     with pytest.raises(LedgerError, match="valid JSON") as raised:
         ledger._write_atomic()
-    assert isinstance(raised.value.__cause__, RecursionError)
+    assert type(raised.value.__cause__) is cause
+
+    assert (tmp_path / "ledger.json").read_bytes() == before
+    assert list(tmp_path.glob(".ledger-*")) == []
+
+
+def test_write_atomic_converts_recursion_error_and_preserves_prior_ledger(tmp_path, monkeypatch):
+    # Whether deep nesting exhausts recursion depends on the interpreter, so inject the error.
+    ledger = Ledger.open(tmp_path)
+    ledger.assign("fixture", _make_finding("one"), "run-1", "sha")
+    before = (tmp_path / "ledger.json").read_bytes()
+    failure = RecursionError("maximum recursion depth exceeded")
+
+    def exhausted(*args: Any, **kwargs: Any) -> str:
+        raise failure
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger_module.json, "dumps", exhausted)
+        with pytest.raises(LedgerError, match="valid JSON") as raised:
+            ledger._write_atomic()
+    assert raised.value.__cause__ is failure
 
     assert (tmp_path / "ledger.json").read_bytes() == before
     assert list(tmp_path.glob(".ledger-*")) == []
