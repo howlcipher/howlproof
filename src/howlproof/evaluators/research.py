@@ -27,11 +27,12 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow
 from fractions import Fraction
 from pathlib import PurePosixPath
 from typing import Any
@@ -74,6 +75,8 @@ MIN_METHODOLOGY_WORDS = 4
 OPS = ("eq", "approx", "lt", "le", "gt", "ge")
 MAX_CLAIMS = 500
 MAX_EXPONENT = 64
+MAX_ARITH_BITS = 2048
+MAX_ARITH_NODES = 128
 
 LIMITATION = (
     "compares author-grounded checks against evidence; sourced claims need an observed "
@@ -156,30 +159,44 @@ def compare(observed: Quantity, op: str, expected: Quantity, tolerance: str) -> 
     return {"lt": delta < 0, "le": delta <= 0, "gt": delta > 0, "ge": delta >= 0}[op]
 
 
+def _bounded(value: Fraction) -> Fraction:
+    if max(value.numerator.bit_length(), value.denominator.bit_length()) > MAX_ARITH_BITS:
+        raise ValueError("arithmetic bit length exceeds permitted range")
+    return value
+
+
 def _arith(node: ast.AST) -> Fraction:
     if isinstance(node, ast.Expression):
         return _arith(node.body)
     if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-        return Fraction(str(node.value))
+        if isinstance(node.value, float) and not math.isfinite(node.value):
+            raise ValueError("non-finite arithmetic constant")
+        return _bounded(Fraction(str(node.value)))
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         inner = _arith(node.operand)
-        return inner if isinstance(node.op, ast.UAdd) else -inner
+        return _bounded(inner if isinstance(node.op, ast.UAdd) else -inner)
     if isinstance(node, ast.BinOp):
         left, right = _arith(node.left), _arith(node.right)
         if isinstance(node.op, ast.Add):
-            return left + right
+            return _bounded(left + right)
         if isinstance(node.op, ast.Sub):
-            return left - right
+            return _bounded(left - right)
         if isinstance(node.op, ast.Mult):
-            return left * right
+            return _bounded(left * right)
         if isinstance(node.op, ast.Div):
             if right == 0:
                 raise ValueError("division by zero")
-            return left / right
+            return _bounded(left / right)
         if isinstance(node.op, ast.Pow):
             if right.denominator != 1 or abs(right) > MAX_EXPONENT or abs(left) > 10**6:
                 raise ValueError("exponent outside the permitted range")
-            return left ** int(right)
+            if left == 0 and right < 0:
+                raise ValueError("division by zero")
+            exponent = int(right)
+            bits = max(left.numerator.bit_length(), left.denominator.bit_length())
+            if bits * abs(exponent) > MAX_ARITH_BITS:
+                raise ValueError("arithmetic bit length exceeds permitted range")
+            return _bounded(left**exponent)
     raise ValueError("only numbers and + - * / ** are permitted in an arithmetic check")
 
 
@@ -192,13 +209,41 @@ def evaluate_arithmetic(check: dict[str, Any]) -> tuple[bool, str]:
         tree = ast.parse(expression.strip(), mode="eval")
     except SyntaxError as bad:
         raise ValueError(f"arithmetic expression is not valid: {bad.msg}") from bad
+    if sum(1 for _ in ast.walk(tree)) > MAX_ARITH_NODES:
+        raise ValueError("arithmetic expression has too many AST nodes")
     result = _arith(tree)
-    value = Decimal(result.numerator) / Decimal(result.denominator)
-    expected = parse_quantity(str(check.get("expected", "")))
-    holds = compare(
-        Quantity(value, ""), str(check.get("op", "")), expected, str(check.get("tolerance", "0"))
-    )
-    return holds, format(value.normalize(), "f")
+    try:
+        value = Decimal(result.numerator) / Decimal(result.denominator)
+        if not value.is_finite():
+            raise ValueError("non-finite arithmetic result")
+        expected = parse_quantity(str(check.get("expected", "")))
+        holds = compare(
+            Quantity(value, ""),
+            str(check.get("op", "")),
+            expected,
+            str(check.get("tolerance", "0")),
+        )
+        return holds, format(value.normalize(), "f")
+    except (InvalidOperation, Overflow, OverflowError) as bad:
+        raise ValueError("arithmetic decimal conversion failed") from bad
+
+
+def _loads_strict_json(raw: bytes) -> Any:
+    def reject_constant(constant: str) -> None:
+        raise ValueError(f"non-finite JSON constant: {constant}")
+
+    def parse_finite_float(number: str) -> float:
+        value = float(number)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite JSON float: {number}")
+        return value
+
+    try:
+        return json.loads(
+            raw.decode("utf-8"), parse_constant=reject_constant, parse_float=parse_finite_float
+        )
+    except RecursionError as bad:
+        raise ValueError("JSON nesting too deep") from bad
 
 
 def _fail(message: str) -> None:
@@ -227,9 +272,18 @@ def validate_bundle(document: Any) -> None:
         ids.add(entry["id"])
         path = entry.get("path")
         pure = PurePosixPath(path) if isinstance(path, str) and path else None
-        if pure is None or pure.is_absolute() or ".." in pure.parts:
+        if (
+            pure is None
+            or not pure.parts
+            or pure.is_absolute()
+            or ".." in pure.parts
+            or "\x00" in path
+            or "\\" in path
+        ):
             _fail(f"evidence[{index}].path must be a relative path inside the bundle")
-        if not isinstance(entry.get("sha256"), str) or len(entry["sha256"]) != 64:
+        if not isinstance(entry.get("sha256"), str) or not re.fullmatch(
+            r"[0-9a-fA-F]{64}", entry["sha256"]
+        ):
             _fail(f"evidence[{index}].sha256 must be a 64 character hex digest")
     seen: set[str] = set()
     for index, item in enumerate(document["claims"]):
@@ -249,6 +303,8 @@ def validate_bundle(document: Any) -> None:
         if not isinstance(refs, list):
             _fail(f"claims[{index}].evidence_refs must be a list")
         for ref in refs:
+            if not isinstance(ref, str):
+                _fail(f"claims[{index}].evidence_refs must contain strings")
             if ref not in ids:
                 _fail(f"claims[{index}].evidence_refs references unknown evidence id {ref!r}")
         check = item.get("check")
@@ -383,7 +439,7 @@ def _load_evidence(
     if acquisition == "OBSERVED":
         source = source_text(raw_source, record.get("content_type"))[:MAX_SOURCE_CHARS]
     try:
-        body = json.loads(raw.decode("utf-8"))
+        body = _loads_strict_json(raw)
         facts_raw = body.get("facts", {}) if isinstance(body, dict) else {}
         text = body.get("text", "") if isinstance(body, dict) else ""
         facts = (
@@ -423,7 +479,7 @@ class ResearchClaims(Evaluator):
         started = time.monotonic()
         raw = context.target.read_bytes(BUNDLE_FILE)
         try:
-            document = json.loads(raw.decode("utf-8"))
+            document = _loads_strict_json(raw)
             validate_bundle(document)
         except (ValueError, UnicodeDecodeError) as bad:
             return Outcome(checks=[self.errored(f"invalid claim bundle: {bad}", suffix="bundle")])
@@ -732,7 +788,7 @@ class ResearchClaims(Evaluator):
                 row["note"] = f"integrity {source.integrity}: {source.note}"
             elif fact not in source.facts:
                 row["relation"] = "irrelevant"
-                row["note"] = f"the evidence has no fact named {fact!r}"
+                row["note"] = source.note or f"the evidence has no fact named {fact!r}"
             else:
                 row["observed"] = source.facts[fact]
                 try:
