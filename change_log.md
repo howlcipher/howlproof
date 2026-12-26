@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+Harden `sast.bandit` and `deps.audit` in `src/howlproof/evaluators/deps.py` so timeouts,
+crashes, unexpected exit codes, empty stdout, and malformed or non-strict JSON never report
+a false `VERIFIED` or bogus finding. Added `_loads_strict_json()` to reject `NaN`,
+`Infinity`, `-Infinity`, overflowing non-finite floats (`1e309`, `-1e309`), and
+`RecursionError`, validated that `results` and `dependencies` are lists of JSON objects,
+guarded `bandit` exit `1` with empty `results` as `UNAVAILABLE`, attached transcript
+`evidence_refs` to `UNAVAILABLE` outcomes for both checks, and added regression tests in
+`tests/test_deps_evaluator.py`.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the
