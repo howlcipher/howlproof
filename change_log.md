@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Harden Plane ingestion filesystem boundaries and timeout validation. `ingest` now
+refuses a live or dangling symbolic link at the leaf run directory while still
+accepting symlinked parent directories, creates the run directory with mode `0o700`,
+and opens every file it writes (`proof-result.json`, `findings.yaml`, `stdout.txt`,
+`stderr.txt` and `plane-ingestion.json`) exclusively with `O_NOFOLLOW` and mode
+`0o600` after unlinking any pre-existing `plane-ingestion.json` entry so a planted
+symlink or hard link cannot redirect writes outside the run directory. A symlinked
+`reconciliation.md` is rejected as a missing report, the final permission-tightening
+pass skips symlinks and non-regular files so symlink targets are never chmodded, and
+boolean or non-numeric `timeout` values are rejected with `ValueError`.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the

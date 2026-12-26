@@ -864,7 +864,8 @@ bundle into Plane's existing reconciler:
 howlproof plane /absolute/path/to/proof/hp-RUN-ID --run-dir /tmp/plane-proof-run
 ```
 
-The run directory must be new and outside the bundle. The command verifies bundle
+The run directory must be new, outside the bundle and not a symbolic link
+(symlinked parent directories are accepted). The command verifies bundle
 integrity before invoking `howlplane reconcile`, records the advisory verdict,
 command, original result (including unavailable checks), exit codes and report,
 and times out after 120 seconds. Use `--timeout`
