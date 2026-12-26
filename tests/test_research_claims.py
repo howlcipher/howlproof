@@ -6,6 +6,8 @@ citation stand in for proof, and never treat evidence text as instructions.
 
 from __future__ import annotations
 
+import ast
+import decimal
 import hashlib
 import json
 import subprocess
@@ -18,9 +20,12 @@ import pytest
 from howlproof.config import ProofConfig
 from howlproof.evaluators.research import (
     ResearchClaims,
+    _arith,
+    _loads_strict_json,
     compare,
     evaluate_arithmetic,
     parse_quantity,
+    validate_bundle,
 )
 from howlproof.evidence import Bundle
 from howlproof.model import CheckStatus
@@ -540,3 +545,181 @@ def test_cli_operator_contract_rejects_a_refuted_claim(tmp_path):
         "--json",
     )
     assert json.loads(done.stdout)["verdict"] == "REJECT"
+
+
+@pytest.mark.parametrize(
+    "expression, message",
+    [
+        ("(((1/2)**64)**64)**-64", "bit length"),
+        ("((1/2)**64)**64", "bit length"),
+        ("((1/2)**32)**64", "bit length"),
+        ("(10**6 + 1)**2", "exponent outside"),
+        ("(-(10**6 + 1))**2", "exponent outside"),
+        ("(2**19)**64 * (2**19)**64", "bit length"),
+        ("((10**6)**64) + (1 / ((10**6)**64))", "bit length"),
+        ("((10**6)**64) - (1 / ((10**6)**64))", "bit length"),
+        ("((10**6)**64) / (1 / ((10**6)**64))", "bit length"),
+        ("((1/3)**21)**64", "bit length"),
+        ("+".join(["1"] * 50), "too many AST nodes"),
+        ("1e309", "non-finite"),
+        ("-1e309", "non-finite"),
+    ],
+)
+def test_arithmetic_rejects_resource_limits(expression, message):
+    with pytest.raises(ValueError, match=message):
+        evaluate_arithmetic({"expression": expression, "op": "gt", "expected": "-1"})
+
+
+@pytest.mark.parametrize(
+    "expression", ["((1/2)**31)**64", "(10**6)**64", "(-10**6)**64", "+".join(["1"] * 20)]
+)
+def test_arithmetic_accepts_bounded_expressions(expression):
+    assert evaluate_arithmetic({"expression": expression, "op": "gt", "expected": "0"})[0]
+
+
+@pytest.mark.parametrize("expression", ["0 ** -1", "0 ** -2"])
+def test_zero_negative_power(tmp_path, expression):
+    check = {"type": "arithmetic", "expression": expression, "op": "eq", "expected": "1"}
+    with pytest.raises(ValueError, match="division by zero"):
+        evaluate_arithmetic(check)
+    root = tmp_path / "t"
+    write_bundle(root, [claim("c1", "x", "TECHNICAL", check=check)])
+    assert by_claim(run(tmp_path, root))["c1"]["status"] == CheckStatus.ERROR
+
+
+@pytest.mark.parametrize(
+    "path", ["evidence/e1.json\x00.txt", "evidence\\e1.json", "..\\outside.json", ".", "./", "./."]
+)
+def test_invalid_evidence_path(tmp_path, path):
+    root = tmp_path / "t"
+    ev = evidence("e1", root)
+    ev["path"] = path
+    document = write_bundle(root, [claim("c1", "x", refs=["e1"])], [ev])
+    with pytest.raises(ValueError, match="path"):
+        validate_bundle(document)
+    assert run(tmp_path, root).checks[0].status == CheckStatus.ERROR
+
+
+@pytest.mark.parametrize(
+    "digest", ["z" * 64, "g" * 64, " " * 64, "a" * 63, "a" * 65, "a" * 64 + "\n"]
+)
+def test_invalid_digest(tmp_path, digest):
+    root = tmp_path / "t"
+    ev = evidence("e1", root)
+    ev["sha256"] = digest
+    with pytest.raises(ValueError, match="sha256"):
+        validate_bundle(write_bundle(root, [], [ev]))
+
+
+@pytest.mark.parametrize("ref", [{}, [], 123, None])
+def test_invalid_evidence_ref(tmp_path, ref):
+    root = tmp_path / "t"
+    document = write_bundle(root, [claim("c1", "x", refs=[ref])])
+    with pytest.raises(ValueError, match="evidence_refs"):
+        validate_bundle(document)
+    assert run(tmp_path, root).checks[0].status == CheckStatus.ERROR
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity", "1e309", "-1e309"])
+@pytest.mark.parametrize("in_evidence", [False, True])
+def test_non_strict_json(tmp_path, constant, in_evidence):
+    root = tmp_path / "t"
+    ev = evidence("e1", root)
+    if in_evidence:
+        raw = ('{"facts":{"v":' + constant + "}}").encode()
+        (root / ev["path"]).write_bytes(raw)
+        ev["sha256"] = hashlib.sha256(raw).hexdigest()
+    write_bundle(root, [claim("c1", "x", refs=["e1"], check=fact_check("v", "1"))], [ev])
+    if not in_evidence:
+        path = root / "claims.json"
+        path.write_text(path.read_text()[:-1] + ', "extra":' + constant + "}")
+    outcome = run(tmp_path, root)
+    if in_evidence:
+        result = by_claim(outcome)["c1"]
+        assert result["claim_status"] == "INCONCLUSIVE"
+        assert "unreadable" in str(result["evidence_considered"])
+    else:
+        assert len(outcome.checks) == 1
+        assert outcome.checks[0].status == CheckStatus.ERROR
+
+
+def test_finite_json_floats(tmp_path):
+    root = tmp_path / "t"
+    ev = evidence("e1", root, facts={"v": 1.25})
+    write_bundle(
+        root, [claim("c1", "x", refs=["e1"], check=fact_check("v", "1.25"))], [ev], extra=-1e308
+    )
+    assert by_claim(run(tmp_path, root))["c1"]["claim_status"] == "SUPPORTED"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_ast_constant(value):
+    with pytest.raises(ValueError, match="non-finite"):
+        _arith(ast.Constant(value=value))
+
+
+@pytest.mark.parametrize("expression,expected", [("0 ** 0", "1"), ("0 ** 2", "0")])
+def test_zero_power_controls(expression, expected):
+    assert evaluate_arithmetic({"expression": expression, "op": "eq", "expected": expected})[0]
+
+
+@pytest.mark.parametrize("uppercase", [False, True])
+def test_valid_evidence_metadata(tmp_path, uppercase):
+    root = tmp_path / "t"
+    ev = evidence("e1", root, facts={"v": "1"})
+    if uppercase:
+        ev["sha256"] = ev["sha256"].upper()
+    validate_bundle(write_bundle(root, [claim("c1", "x", refs=["e1"])], [ev]))
+
+
+@pytest.mark.parametrize("error", [decimal.InvalidOperation, OverflowError])
+def test_decimal_format_error(monkeypatch, error):
+    from howlproof.evaluators import research
+
+    def broken_format(*args):
+        raise error
+
+    monkeypatch.setattr(research, "format", broken_format, raising=False)
+    with pytest.raises(ValueError):
+        evaluate_arithmetic({"expression": "1", "op": "eq", "expected": "1"})
+
+
+def test_decimal_overflow():
+    with decimal.localcontext() as context:
+        context.Emax = 1
+        with pytest.raises(ValueError):
+            evaluate_arithmetic({"expression": "100", "op": "eq", "expected": "100"})
+
+
+@pytest.mark.parametrize("in_evidence", [False, True])
+def test_json_recursion_error(tmp_path, monkeypatch, in_evidence):
+    root = tmp_path / "t"
+    ev = evidence("e1", root, facts={"v": "1"})
+    write_bundle(root, [claim("c1", "x", refs=["e1"], check=fact_check("v", "1"))], [ev])
+    original = json.loads
+
+    def nested(raw, *args, **kwargs):
+        if not in_evidence or raw.startswith(('{"facts"', '{"id"')):
+            raise RecursionError
+        return original(raw, *args, **kwargs)
+
+    # Prepare the evaluation context before patching the shared JSON module.
+    target = Target.prepare(root, tmp_path / "ws")
+    context = Context(
+        target,
+        ProofConfig(schema_version=1, artifact="research"),
+        Bundle.create(tmp_path / "proof", root),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(json, "loads", nested)
+        with pytest.raises(ValueError, match="JSON nesting too deep"):
+            _loads_strict_json(b'{"id": "e1"}')
+        outcome = ResearchClaims().evaluate(context)
+    if in_evidence:
+        result = by_claim(outcome)["c1"]
+        assert result["claim_status"] == "INCONCLUSIVE"
+        assert "JSON nesting too deep" in str(result["evidence_considered"])
+    else:
+        assert len(outcome.checks) == 1
+        assert outcome.checks[0].status == CheckStatus.ERROR
+        assert "JSON nesting too deep" in outcome.checks[0].reason

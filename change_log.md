@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Harden `research.claims` against oversized arithmetic, malformed evidence metadata,
+  and non-finite or excessively nested JSON.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the
