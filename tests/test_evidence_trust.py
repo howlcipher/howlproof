@@ -783,6 +783,22 @@ def test_cli_acquire_refuses_a_private_target_and_records_the_failure(tmp_path):
     assert "169.254.169.254" in attempts
 
 
+def test_cli_acquire_refusal_with_symlinked_attempts_returns_usage_without_traceback(tmp_path):
+    store_root = tmp_path / "st"
+    store_root.mkdir()
+    outside = tmp_path / "outside.log"
+    outside.write_text("keep\n", encoding="utf-8")
+    (store_root / "attempts.jsonl").symlink_to(outside)
+
+    done = _cli("acquire", "--store", str(store_root), "--url", "http://169.254.169.254/")
+    assert done.returncode == 2
+    assert "Traceback" not in done.stderr
+    payload = json.loads(done.stderr)
+    assert "non-public" in payload["error"]
+    assert "attempts.jsonl" in payload["error"]
+    assert outside.read_text(encoding="utf-8") == "keep\n"
+
+
 def test_text_presence_records_disagreement_between_older_and_newer_artifacts(tmp_path, store):
     """An outdated source says one thing, a newer authoritative source another."""
     root = tmp_path / "bundle"

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+Harden local file and acquisition store I/O in `howlproof.acquire` against special
+files, symlinks below the store root, unbounded reads, and non-finite JSON numbers.
+`acquire_file` now opens targets non-blocking, requires a regular file (rejecting
+FIFOs, directories, devices, sockets, and NUL paths with `AcquireError` while still
+allowing normal symlinks and symlinked parents to regular files), and reads in bounded
+64 KiB chunks up to `max_bytes + 1`. `AcquisitionStore.add` and `log_failure` check
+record size against `MAX_RECORD_BYTES` (256 KiB) before writing, open `raw/` and
+`records/` relative to the store root with `O_DIRECTORY | O_NOFOLLOW`, pre-check both
+targets before writing either file, and refuse symlinked or non-regular subdirectories
+and targets (`raw/<digest>`, `records/<id>.json`, `attempts.jsonl`) while keeping
+symlinked parents above the store root working. `AcquisitionStore.verify` enforces
+`MAX_RECORD_BYTES`, non-symlink regular bounded reads, and strict JSON parsing
+(rejecting `NaN`, `Infinity`, `-Infinity`, overflowing floats such as `1e999`, deep
+nesting, non-UTF-8 bytes, and `record_digest` errors) without raising; malformed record
+JSON now returns `RECORD_TAMPERED` instead of `MISSING`. `howlproof acquire` catches
+`AcquireError` from `log_failure` and reports both the acquisition and logging errors
+with exit `2`.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the
