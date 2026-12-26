@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Harden ledger file I/O, locking and JSON parsing. `ledger.json` is now opened
+directly with `O_NOFOLLOW` and `O_NONBLOCK` (closing the gap between the symlink
+check and open), and both `ledger.json` and `ledger.lock` are verified to be
+regular files via `fstat` before reading or locking so directories, FIFOs and
+other non-regular files are refused with `LedgerError` without blocking. Ledger
+reads and writes are capped at 16 MiB (`MAX_LEDGER_BYTES`), UTF-8 is decoded
+strictly, and non-finite JSON numbers (`NaN`, `Infinity`, `-Infinity` and
+overflowing float literals) are refused on both read and write. Visible change:
+a directory or FIFO at `ledger.json`, or `findings --ledger` pointed at a file,
+used to read as an empty ledger and now fails with exit `2`.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the
