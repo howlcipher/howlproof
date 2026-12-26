@@ -909,6 +909,9 @@ forecasts and judgments are REQUIRES_EXTERNAL_VALIDATION, hypotheses and uncited
 are INCONCLUSIVE, and an empty acceptance contract still yields INSUFFICIENT_EVIDENCE.
 Sourced claims reach SUPPORTED/REFUTED only on evidence whose bytes were observed by
 `howlproof acquire` (pass `--acquisition-store`); declared independence confers nothing.
+`howlproof acquire --file` reads only bounded regular files, and the acquisition store
+refuses symlinks, special files, oversized records (over 256 KiB), and non-finite JSON
+numbers below the store root on write and verification.
 
 Pass `--scope-file PATH` to `howlproof evaluate` to bind a caller-owned
 JSON scope object into the sealed bundle (`scope.json` and manifest
