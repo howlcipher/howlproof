@@ -5,12 +5,17 @@ Every test is offline. Resolution and transport are injected; nothing here opens
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
 
+import howlproof.acquire as acquire_mod
 from howlproof.acquire import (
+    MAX_RECORD_BYTES,
     AcquireError,
     AcquisitionStore,
     FetchLimits,
@@ -359,3 +364,473 @@ def test_an_oversize_local_file_is_refused(tmp_path):
 def test_a_missing_local_file_is_refused(tmp_path):
     with pytest.raises(AcquireError, match="cannot read"):
         acquire_file(tmp_path / "gone.txt")
+
+
+def test_acquire_file_refuses_fifo_symlink_to_fifo_directory_and_nul_path(tmp_path):
+    fifo = tmp_path / "pipe.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(AcquireError, match="not a regular file"):
+        acquire_file(fifo)
+
+    fifo_link = tmp_path / "pipe-link"
+    fifo_link.symlink_to(fifo)
+    with pytest.raises(AcquireError, match="not a regular file"):
+        acquire_file(fifo_link)
+
+    directory = tmp_path / "subdir"
+    directory.mkdir()
+    with pytest.raises(AcquireError, match="not a regular file"):
+        acquire_file(directory)
+
+    dev_null = Path("/dev/null")
+    if dev_null.exists():
+        with pytest.raises(AcquireError, match="not a regular file"):
+            acquire_file(dev_null)
+
+    with pytest.raises(AcquireError, match="cannot read"):
+        acquire_file(Path(f"{tmp_path}/bad\x00name.txt"))
+
+
+def test_acquire_file_refuses_file_growing_after_fstat_with_bounded_reads(tmp_path, monkeypatch):
+    source = tmp_path / "growing.txt"
+    source.write_bytes(b"a" * 5000)
+
+    real_fstat = os.fstat
+    real_read = os.read
+    bytes_read = 0
+
+    def fake_fstat(fd: int):
+        st = real_fstat(fd)
+        return os.stat_result(
+            (
+                st.st_mode,
+                st.st_ino,
+                st.st_dev,
+                st.st_nlink,
+                st.st_uid,
+                st.st_gid,
+                10,  # pretend size is well within limit at fstat time
+                st.st_atime,
+                st.st_mtime,
+                st.st_ctime,
+            )
+        )
+
+    def counting_read(fd: int, size: int) -> bytes:
+        nonlocal bytes_read
+        chunk = real_read(fd, size)
+        bytes_read += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(acquire_mod.os, "fstat", fake_fstat)
+    monkeypatch.setattr(acquire_mod.os, "read", counting_read)
+
+    with pytest.raises(AcquireError, match="larger than"):
+        acquire_file(source, limits=FetchLimits(max_bytes=100))
+    assert bytes_read <= 101
+
+
+def test_acquire_file_accepts_exact_limit_symlinked_file_and_symlinked_parent(tmp_path):
+    real_dir = tmp_path / "real_home"
+    real_dir.mkdir()
+    link_dir = tmp_path / "home"
+    link_dir.symlink_to(real_dir)
+
+    exact = real_dir / "exact.txt"
+    exact.write_bytes(b"x" * 100)
+    record, raw = acquire_file(exact, limits=FetchLimits(max_bytes=100))
+    assert len(raw) == 100
+    assert record["size"] == 100
+
+    file_link = tmp_path / "file_link.txt"
+    file_link.symlink_to(exact)
+    _, raw_via_file_link = acquire_file(file_link, limits=FetchLimits(max_bytes=100))
+    assert raw_via_file_link == b"x" * 100
+
+    _, raw_via_parent_link = acquire_file(link_dir / "exact.txt", limits=FetchLimits(max_bytes=100))
+    assert raw_via_parent_link == b"x" * 100
+
+
+# -- store write hardening --------------------------------------------------------------
+
+
+def _sample_acquisition():
+    return acquire_url(
+        "https://a.example.com/doc",
+        transport=Fake(ok()),
+        resolve=R,
+        now="2026-11-05T12:00:00Z",
+    )
+
+
+def _expected_id(record: dict) -> str:
+    body = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    return "acq-" + hashlib.sha256(body).hexdigest()[:16]
+
+
+@pytest.mark.parametrize("subdir", ["raw", "records"])
+def test_store_add_refuses_symlinked_subdirs_and_leaves_outside_untouched(tmp_path, subdir):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    (store_root / subdir).symlink_to(outside)
+
+    store = AcquisitionStore(store_root)
+    record, raw = _sample_acquisition()
+    with pytest.raises(AcquireError, match=subdir):
+        store.add(record, raw)
+
+    assert list(outside.iterdir()) == []
+    other = "records" if subdir == "raw" else "raw"
+    if (store_root / other).exists():
+        assert list((store_root / other).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "target_kind", ["raw_symlink", "raw_dangling", "rec_symlink", "rec_dangling"]
+)
+def test_store_add_refuses_symlinked_or_dangling_target_files(tmp_path, target_kind):
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"sentinel")
+    store_root = tmp_path / "store"
+    (store_root / "raw").mkdir(parents=True)
+    (store_root / "records").mkdir(parents=True)
+
+    record, raw = _sample_acquisition()
+    digest = record["content_sha256"]
+    acq_id = _expected_id(record)
+
+    if target_kind == "raw_symlink":
+        (store_root / "raw" / digest).symlink_to(outside)
+    elif target_kind == "raw_dangling":
+        (store_root / "raw" / digest).symlink_to(tmp_path / "does-not-exist")
+    elif target_kind == "rec_symlink":
+        (store_root / "records" / f"{acq_id}.json").symlink_to(outside)
+    elif target_kind == "rec_dangling":
+        (store_root / "records" / f"{acq_id}.json").symlink_to(tmp_path / "does-not-exist")
+
+    store = AcquisitionStore(store_root)
+    with pytest.raises(AcquireError):
+        store.add(record, raw)
+
+    assert outside.read_bytes() == b"sentinel"
+    assert not (tmp_path / "does-not-exist").exists()
+    if target_kind.startswith("raw_"):
+        assert not (store_root / "records" / f"{acq_id}.json").exists()
+    else:
+        assert not (store_root / "raw" / digest).exists()
+
+
+@pytest.mark.parametrize("where", ["raw", "records"])
+def test_store_add_refuses_fifo_targets_without_blocking_or_partial_write(tmp_path, where):
+    store_root = tmp_path / "store"
+    (store_root / "raw").mkdir(parents=True)
+    (store_root / "records").mkdir(parents=True)
+
+    record, raw = _sample_acquisition()
+    digest = record["content_sha256"]
+    acq_id = _expected_id(record)
+
+    if where == "raw":
+        os.mkfifo(store_root / "raw" / digest)
+    else:
+        os.mkfifo(store_root / "records" / f"{acq_id}.json")
+
+    store = AcquisitionStore(store_root)
+    with pytest.raises(AcquireError):
+        store.add(record, raw)
+
+    if where == "raw":
+        assert not (store_root / "records" / f"{acq_id}.json").exists()
+    else:
+        assert not (store_root / "raw" / digest).exists()
+
+
+def test_store_add_refuses_oversized_record_before_touching_disk(tmp_path):
+    store_root = tmp_path / "store"
+    store = AcquisitionStore(store_root)
+    record, raw = _sample_acquisition()
+    record["note"] = "x" * MAX_RECORD_BYTES
+
+    with pytest.raises(AcquireError, match="larger than"):
+        store.add(record, raw)
+    assert not store_root.exists()
+
+
+def test_store_under_symlinked_parent_works_for_add_log_and_verify(tmp_path):
+    real_parent = tmp_path / "var_home"
+    real_parent.mkdir()
+    link_parent = tmp_path / "home"
+    link_parent.symlink_to(real_parent)
+
+    store = AcquisitionStore(link_parent / "store")
+    record, raw = _sample_acquisition()
+    sealed = store.add(record, raw)
+    store.log_failure("https://example.invalid/", "refused", now="2026-11-05T12:00:00Z")
+
+    verified = store.verify(sealed["id"], sealed["content_sha256"])
+    assert verified.status == "OBSERVED"
+    assert verified.raw == raw
+    assert verified.record is not None
+    assert (real_parent / "store" / "attempts.jsonl").exists()
+
+
+def test_store_log_failure_refuses_symlink_and_fifo_and_appends_normally(tmp_path):
+    outside = tmp_path / "outside.log"
+    outside.write_text("original\n", encoding="utf-8")
+
+    symlink_store = AcquisitionStore(tmp_path / "st_link")
+    symlink_store.root.mkdir()
+    (symlink_store.root / "attempts.jsonl").symlink_to(outside)
+    with pytest.raises(AcquireError, match="attempts.jsonl"):
+        symlink_store.log_failure("https://a.example.com/", "boom")
+    assert outside.read_text(encoding="utf-8") == "original\n"
+
+    fifo_store = AcquisitionStore(tmp_path / "st_fifo")
+    fifo_store.root.mkdir()
+    os.mkfifo(fifo_store.root / "attempts.jsonl")
+    with pytest.raises(AcquireError, match="attempts.jsonl"):
+        fifo_store.log_failure("https://a.example.com/", "boom")
+
+    dangling_store = AcquisitionStore(tmp_path / "st_dangling")
+    dangling_store.root.mkdir()
+    missing_outside = tmp_path / "never_created.log"
+    (dangling_store.root / "attempts.jsonl").symlink_to(missing_outside)
+    with pytest.raises(AcquireError, match="attempts.jsonl"):
+        dangling_store.log_failure("https://a.example.com/", "boom")
+    assert not missing_outside.exists()
+
+    normal_store = AcquisitionStore(tmp_path / "st_ok")
+    normal_store.log_failure("src-1", "err-1", now="2026-11-05T12:00:00Z")
+    normal_store.log_failure("src-2", "err-2", now="2026-11-05T12:01:00Z")
+    lines = (normal_store.root / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["source"] == "src-1"
+    assert json.loads(lines[1])["source"] == "src-2"
+
+
+# -- store verify hardening -------------------------------------------------------------
+
+
+def _rehash_with_nan(doc: dict) -> str:
+    body = {k: v for k, v in doc.items() if k != "record_sha256"}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=True).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
+@pytest.mark.parametrize("subdir", ["records", "raw"])
+def test_verify_refuses_symlinked_store_directories(tmp_path, subdir):
+    store, sealed = stored(tmp_path)
+    moved = tmp_path / f"moved_{subdir}"
+    (store.root / subdir).rename(moved)
+    (store.root / subdir).symlink_to(moved)
+
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+@pytest.mark.parametrize("which", ["record", "raw"])
+def test_verify_refuses_symlinked_files_even_with_valid_contents(tmp_path, which):
+    store, sealed = stored(tmp_path)
+    target = (
+        store.root / "records" / f"{sealed['id']}.json"
+        if which == "record"
+        else store.root / "raw" / sealed["content_sha256"]
+    )
+    moved = tmp_path / f"moved_{which}"
+    target.rename(moved)
+    target.symlink_to(moved)
+
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+@pytest.mark.parametrize("which", ["record", "raw"])
+def test_verify_refuses_dangling_symlinks(tmp_path, which):
+    store, sealed = stored(tmp_path)
+    target = (
+        store.root / "records" / f"{sealed['id']}.json"
+        if which == "record"
+        else store.root / "raw" / sealed["content_sha256"]
+    )
+    target.unlink()
+    target.symlink_to(tmp_path / "nowhere")
+
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+@pytest.mark.parametrize("which", ["record", "raw"])
+@pytest.mark.parametrize("kind", ["fifo", "dir"])
+def test_verify_refuses_fifo_or_directory_in_place_of_store_files(tmp_path, which, kind):
+    store, sealed = stored(tmp_path)
+    target = (
+        store.root / "records" / f"{sealed['id']}.json"
+        if which == "record"
+        else store.root / "raw" / sealed["content_sha256"]
+    )
+    target.unlink()
+    if kind == "fifo":
+        os.mkfifo(target)
+    else:
+        target.mkdir()
+
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+def test_verify_refuses_oversized_record_json(tmp_path):
+    store, sealed = stored(tmp_path)
+    rec_path = store.root / "records" / f"{sealed['id']}.json"
+    rec_path.write_bytes(b" " * (MAX_RECORD_BYTES + 1))
+
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+@pytest.mark.parametrize(
+    ("token", "value"),
+    [
+        ("NaN", float("nan")),
+        ("Infinity", float("inf")),
+        ("-Infinity", float("-inf")),
+        ("1e999", float("inf")),
+    ],
+)
+def test_verify_rejects_non_finite_json_constants_even_with_matching_digest(tmp_path, token, value):
+    store, sealed = stored(tmp_path)
+    rec_path = store.root / "records" / f"{sealed['id']}.json"
+    doc = json.loads(rec_path.read_text(encoding="utf-8"))
+    doc["hostile"] = value
+    doc["record_sha256"] = _rehash_with_nan(doc)
+    raw_json = json.dumps(doc, sort_keys=True, allow_nan=True)
+    if token == "1e999":
+        raw_json = raw_json.replace(": Infinity", ": 1e999")
+        assert ": 1e999" in raw_json
+    rec_path.write_text(raw_json, encoding="utf-8")
+
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+def test_verify_rejects_malformed_deep_non_utf8_and_non_object_records(tmp_path):
+    store, sealed = stored(tmp_path)
+    rec_path = store.root / "records" / f"{sealed['id']}.json"
+
+    rec_path.write_text("{not valid json", encoding="utf-8")
+    res = store.verify(sealed["id"], sealed["content_sha256"])
+    assert res.status == "RECORD_TAMPERED" and res.record is None
+
+    rec_path.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    res = store.verify(sealed["id"], sealed["content_sha256"])
+    assert res.status == "RECORD_TAMPERED" and res.record is None
+
+    rec_path.write_bytes(b"\xff\xfe\xfd")
+    res = store.verify(sealed["id"], sealed["content_sha256"])
+    assert res.status == "RECORD_TAMPERED" and res.record is None
+
+    rec_path.write_text('["not", "an", "object"]', encoding="utf-8")
+    res = store.verify(sealed["id"], sealed["content_sha256"])
+    assert res.status == "RECORD_TAMPERED" and res.record is None
+
+
+def test_verify_handles_missing_content_sha256_with_none_pointer(tmp_path):
+    store, sealed = stored(tmp_path)
+    rec_path = store.root / "records" / f"{sealed['id']}.json"
+    doc = json.loads(rec_path.read_text(encoding="utf-8"))
+    del doc["content_sha256"]
+    doc["record_sha256"] = AcquisitionStore.record_digest(doc)
+    rec_path.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+
+    result = store.verify(sealed["id"], None)
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+@pytest.mark.parametrize("exc", [ValueError("bad value"), TypeError("bad type")])
+def test_verify_catches_record_digest_errors(tmp_path, monkeypatch, exc):
+    store, sealed = stored(tmp_path)
+
+    def boom(_record):
+        raise exc
+
+    monkeypatch.setattr(AcquisitionStore, "record_digest", staticmethod(boom))
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "RECORD_TAMPERED"
+    assert result.record is None
+
+
+def test_verify_reports_missing_raw_file_and_oversized_raw_file(tmp_path, monkeypatch):
+    store, sealed = stored(tmp_path)
+    raw_path = store.root / "raw" / sealed["content_sha256"]
+
+    raw_path.unlink()
+    missing = store.verify(sealed["id"], sealed["content_sha256"])
+    assert missing.status == "MISSING"
+    assert missing.record is not None
+
+    raw_path.write_bytes(b"z" * 200)
+    monkeypatch.setattr(acquire_mod, "MAX_RAW_BYTES", 100)
+    too_large = store.verify(sealed["id"], sealed["content_sha256"])
+    assert too_large.status == "TOO_LARGE"
+    assert too_large.record is not None
+
+
+def test_verify_rejects_raw_file_growing_after_fstat_with_bounded_reads(tmp_path, monkeypatch):
+    store, sealed = stored(tmp_path)
+    raw_path = store.root / "raw" / sealed["content_sha256"]
+    raw_path.write_bytes(b"z" * 5000)
+    monkeypatch.setattr(acquire_mod, "MAX_RAW_BYTES", 100)
+
+    real_fstat = os.fstat
+    real_read = os.read
+    raw_ino = raw_path.stat().st_ino
+    raw_bytes_read = 0
+    raw_fds: set[int] = set()
+
+    def fake_fstat(fd: int):
+        st = real_fstat(fd)
+        if st.st_ino == raw_ino and stat.S_ISREG(st.st_mode):
+            raw_fds.add(fd)
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    10,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+        return st
+
+    def counting_read(fd: int, size: int) -> bytes:
+        nonlocal raw_bytes_read
+        chunk = real_read(fd, size)
+        if fd in raw_fds:
+            raw_bytes_read += len(chunk)
+        return chunk
+
+    monkeypatch.setattr(acquire_mod.os, "fstat", fake_fstat)
+    monkeypatch.setattr(acquire_mod.os, "read", counting_read)
+
+    result = store.verify(sealed["id"], sealed["content_sha256"])
+    assert result.status == "TOO_LARGE"
+    assert raw_bytes_read <= 101
+
+
+def test_verify_rejects_acquisition_id_with_trailing_newline(tmp_path):
+    store, sealed = stored(tmp_path)
+    result = store.verify(f"{sealed['id']}\n", sealed["content_sha256"])
+    assert result.status == "MISSING"

@@ -483,7 +483,10 @@ def _acquire(args: argparse.Namespace) -> int:
         )
         sealed = store.add(record, raw)
     except AcquireError as error:
-        store.log_failure(source, str(error))
+        try:
+            store.log_failure(source, str(error))
+        except AcquireError as log_error:
+            return _fail(f"{error}; could not log failure: {log_error}", EXIT_USAGE)
         return _fail(str(error), EXIT_USAGE)
     print(json.dumps(sealed, indent=2, sort_keys=True))
     return 0

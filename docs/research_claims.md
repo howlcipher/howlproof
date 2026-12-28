@@ -166,6 +166,13 @@ tamper *evidence*, not authentication: whoever can write the store can forge a r
 no signing key or execution boundary, so none is claimed. `OPERATOR_FILE` records are
 attested, not observed, and are labelled `OPERATOR_ATTESTED_FILE`.
 
+Local `--file` reads open non-blocking, require a regular file (while still allowing operator
+symlinks and symlinked parent directories), and read in bounded chunks up to the configured
+limit. Below the store root, `add`, `log_failure`, and `verify` refuse symlinked or
+non-regular subdirectories and files (`raw/`, `records/`, `attempts.jsonl`), cap record JSON
+at 256 KiB, and reject malformed or non-finite JSON (`NaN`, `Infinity`, `-Infinity`, `1e999`)
+as `RECORD_TAMPERED` without raising.
+
 ## Compatibility and migration
 
 * `howl.claim_bundle/v1` is unchanged; new fields are optional. Verdict names are unchanged.
