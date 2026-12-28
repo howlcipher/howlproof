@@ -977,20 +977,23 @@ def test_replay_fixed_unseen_finding_file_is_inconclusive(tmp_path, capsys, monk
     assert expected in item["reason"]
 
 
-def _build_output_fixture(tmp_path: Path, capsys: Any, *, tracked: bool) -> dict[str, Any]:
+def _build_output_fixture(
+    tmp_path: Path, capsys: Any, *, tracked: bool, directory: str = "build/pkg"
+) -> dict[str, Any]:
     """A VERIFIED_FIXED finding in a file that only include_ignored makes visible.
 
     HEAD holds the defect again when the file is tracked. Otherwise no revision holds the file.
     """
     repo = tmp_path / "repo"
-    output = repo / "node_modules" / "pkg" / "app.py"
+    output = repo / directory / "app.py"
     output.parent.mkdir(parents=True)
     _git(repo, "init", "-b", "main")
     contract = "schema_version: 1\nartifact: outputs\nprofiles: [secrets.scan]\n"
     (tmp_path / "bare.yaml").write_text(contract, encoding="utf-8")
-    contract += "include_ignored: [node_modules/pkg/]\n"
+    contract += f"include_ignored: [{directory}/]\n"
     (repo / "howlproof.yaml").write_text(contract, encoding="utf-8")
-    (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    top = Path(directory).parts[0]
+    (repo / ".gitignore").write_text(f"{top}/\n", encoding="utf-8")
 
     def commit(content: str) -> None:
         output.write_text(content, encoding="utf-8")
@@ -1007,7 +1010,7 @@ def _build_output_fixture(tmp_path: Path, capsys: Any, *, tracked: bool) -> dict
     commit("TOKEN_VALUE = None\n")
     arguments = ["--bundle", evaluated["path"], "--target", str(repo)]
     [finding] = evaluated["findings"]
-    assert finding["location"].startswith("node_modules/pkg/app.py")
+    assert finding["location"].startswith(f"{directory}/app.py")
     assert main(["verify-fix", finding["id"], *arguments, "--evidence-root", str(ledger)]) == 0
     commit(defect)
     capsys.readouterr()
@@ -1023,16 +1026,26 @@ def test_replay_fixed_build_output_missing_from_git_is_inconclusive(tmp_path, ca
     assert "include_ignored" in report["results"][0]["reason"]
 
 
-def test_replay_fixed_file_in_skipped_directory_needs_include_ignored(tmp_path, capsys):
+def test_replay_fixed_file_in_skipped_directory_is_inconclusive(tmp_path, capsys, monkeypatch):
+    with monkeypatch.context() as patched:
+        patched.setattr("howlproof.target.SKIP_DIRS", frozenset())
+        fixture = _build_output_fixture(
+            tmp_path, capsys, tracked=True, directory="node_modules/pkg"
+        )
+
+    for config in (None, tmp_path / "bare.yaml"):
+        code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD", config=config)
+        assert code == 40
+        assert report["results"][0]["status"] == "INCONCLUSIVE"
+        assert "does not evaluate" in report["results"][0]["reason"]
+
+
+def test_replay_fixed_tracked_build_output_still_regresses(tmp_path, capsys):
     fixture = _build_output_fixture(tmp_path, capsys, tracked=True)
 
     code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD")
     assert code == 30
     assert report["results"][0]["status"] == "REGRESSED"
-
-    code, report = _replay_cli(fixture, tmp_path, capsys, "HEAD", config=tmp_path / "bare.yaml")
-    assert code == 40
-    assert "does not evaluate" in report["results"][0]["reason"]
 
 
 def test_replay_fixed_finding_beneath_submodule_is_unseen():
@@ -1495,7 +1508,7 @@ def test_replay_fixed_publication_manifest_finding_end_to_end(tmp_path, capsys):
     assert (code, report["results"][0]["status"]) == (30, "REGRESSED")
 
 
-_OUTPUT = "node_modules/pkg/app.py"
+_OUTPUT = "build/pkg/app.py"
 
 
 def _prepare_script(tmp_path: Path, body: str, *, mode: int = 0o755) -> Path:
@@ -1506,7 +1519,7 @@ def _prepare_script(tmp_path: Path, body: str, *, mode: int = 0o755) -> Path:
 
 
 def _build(content: str) -> str:
-    return f"mkdir -p node_modules/pkg && printf '%s\\n' '{content}' > {_OUTPUT}"
+    return f"mkdir -p build/pkg && printf '%s\\n' '{content}' > {_OUTPUT}"
 
 
 @pytest.mark.parametrize(
@@ -1650,10 +1663,10 @@ def test_replay_fixed_prepared_output_the_evaluator_cannot_copy_is_inconclusive(
 ):
     fixture = _build_output_fixture(tmp_path, capsys, tracked=False)
     body = {
-        "symlink": "mkdir -p node_modules/pkg real && echo x > real/app.py"
+        "symlink": "mkdir -p build/pkg real && echo x > real/app.py"
         f" && ln -s ../../real/app.py {_OUTPUT}",
-        "linked-directory": "mkdir -p node_modules real && echo x > real/app.py"
-        " && ln -s ../real node_modules/pkg",
+        "linked-directory": "mkdir -p build real && echo x > real/app.py"
+        " && ln -s ../real build/pkg",
         "oversized": _build("#" * 5000),
     }[case]
     monkeypatch.setattr("howlproof.target.MAX_FILE_BYTES", 4096)

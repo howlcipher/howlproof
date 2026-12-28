@@ -998,10 +998,9 @@ def _unseen_location(
             f"the finding's file {location!r} is a build output that the contract adds with "
             "include_ignored, and Git does not hold it at this revision"
         )
-    if present and SKIP_DIRS.intersection(path.parts) and not _covers(replayed_outputs, path):
+    if present and SKIP_DIRS.intersection(path.parts):
         return (
-            f"the finding's file {location!r} lies in a directory that HowlProof does not "
-            "evaluate, and this contract does not add it with include_ignored"
+            f"the finding's file {location!r} lies in a directory that HowlProof does not evaluate"
         )
     return ""
 

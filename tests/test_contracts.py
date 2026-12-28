@@ -86,6 +86,12 @@ def reproduction():
         {"acceptance": [{"id": "AC-01", "requirement": "checks_pass", "checks": []}]},
         {"exclusions": [{"check": "x", "reason": "short"}]},
         {"include_ignored": ["../escape"]},
+        {"include_ignored": [""]},
+        {"include_ignored": ["   "]},
+        {"include_ignored": ["\x00"]},
+        {"include_ignored": ["a\x00b"]},
+        {"include_ignored": ["dist/\x00/x"]},
+        {"include_ignored": ["dist", "a\x00b"]},
         {"service": {"base_url": "http://evil.example.com"}},
         {"web": {"root": "../outside"}},
     ],
@@ -123,6 +129,21 @@ def test_config_must_be_a_mapping(tmp_path):
     path.write_text("- just\n- a list\n")
     with pytest.raises(ValueError, match="mapping"):
         read_config(path)
+
+
+def test_read_config_rejects_include_ignored_nul_byte(tmp_path):
+    path = tmp_path / "howlproof.yaml"
+    path.write_text(
+        'schema_version: 1\nartifact: fixture\ninclude_ignored:\n  - "a\\0b"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError, match="NUL"):
+        read_config(path)
+
+
+def test_include_ignored_accepts_valid_relative_entries():
+    entries = ["dist", "./dist/", "missing/output.txt", "."]
+    assert contract(include_ignored=entries).include_ignored == entries
 
 
 # -- results that cannot misrepresent themselves ----------------------------

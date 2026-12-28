@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Keep `include_ignored` inside the same bounds as the rest of target discovery.
+Directories that HowlProof skips (`.git`, `.venv`, `node_modules`, `__pycache__`,
+`.mypy_cache`) are no longer traversed or included. An `include_ignored` entry that
+names one, or a path in one, is refused with a target error that says so, and `replay-fixed` reports findings in those directories as
+`INCONCLUSIVE` rather than exempting contracts that list them. Blank, NUL-byte,
+absolute, and `..` entries are refused during configuration validation (and with
+a target error if target preparation is called directly), while any symlink
+component along an `include_ignored` path is refused with a target error during
+target preparation; symlinks inside a named directory are neither followed nor
+included. The `MAX_FILES` cap now stops expansion early and applies to the
+combined discovered and ignored file set before the workspace is created; a
+target error during the post-evaluation re-listing now raises `TargetMutatedError`
+instead of being ignored. Compatibility note: contracts that name a skipped
+directory are refused until the entry is removed, skipped directories inside a named
+directory are no longer read, blank or NUL-byte `include_ignored`
+entries that previously loaded now fail configuration validation, and symlinked
+`include_ignored` entries are now refused even when they point inside the target.
 Keep evidence bundles inside their directory without refusing valid ones. A `Bundle`
 constructed under a symlinked parent, such as `/home` on Fedora Atomic, no longer
 reports every file as an escape. `find_bundle` accepts a run id only when it names a
