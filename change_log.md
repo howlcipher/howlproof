@@ -9,6 +9,7 @@ real directory directly under the evidence root, and never returns another bundl
 its place. An empty id, a path, a symlinked bundle or a symlinked manifest is a
 `BundleError`. When no run is named, symlinked `hp-*` directories and symlinked manifests
 are ignored, so a command given an evidence root no longer reads through them.
+
 Harden local file and acquisition store I/O in `howlproof.acquire` against special
 files, symlinks below the store root, unbounded reads, and non-finite JSON numbers.
 `acquire_file` now opens targets non-blocking, requires a regular file (rejecting
@@ -26,6 +27,7 @@ nesting, non-UTF-8 bytes, and `record_digest` errors) without raising; malformed
 JSON now returns `RECORD_TAMPERED` instead of `MISSING`. `howlproof acquire` catches
 `AcquireError` from `log_failure` and reports both the acquisition and logging errors
 with exit `2`.
+
 Harden ledger file I/O, locking and JSON parsing. `ledger.json` is now opened
 directly with `O_NOFOLLOW` and `O_NONBLOCK` (closing the gap between the symlink
 check and open), and both `ledger.json` and `ledger.lock` are verified to be
@@ -38,6 +40,7 @@ cannot be serialized as JSON is refused with `LedgerError` while leaving the
 prior ledger intact. Visible change: a directory or FIFO at `ledger.json`, or
 `findings --ledger` pointed at a file, used to read as an empty ledger and now
 fails with exit `2`.
+
 Harden detached SSH attestation manifest reading and input validation in
 `howlproof.attestation`. Reading `manifest.json` now opens the file with
 `O_RDONLY`, `O_NOFOLLOW` and `O_NONBLOCK`, verifies `S_ISREG` and a 16 MiB size
@@ -54,6 +57,7 @@ check at the 64,000-byte limit, and verifies the allowed-signers file is an
 existing regular file (following symlinks). On the CLI, a missing signature file
 now exits `4` (`SignatureError`) instead of `2`, while a bad manifest still
 exits `2`.
+
 Harden Plane ingestion filesystem boundaries and timeout validation. `ingest` now
 refuses a live or dangling symbolic link at the leaf run directory while still
 accepting symlinked parent directories, creates the run directory with mode `0o700`,
@@ -64,6 +68,7 @@ symlink or hard link cannot redirect writes outside the run directory. A symlink
 `reconciliation.md` is rejected as a missing report, the final permission-tightening
 pass skips symlinks and non-regular files so symlink targets are never chmodded, and
 boolean or non-numeric `timeout` values are rejected with `ValueError`.
+
 Harden calibration corpus reading and verification. `read_corpus` and `calibrate`
 now open the corpus with `O_NOFOLLOW` and `O_NONBLOCK`, require a regular file, and
 read at most `256000` bytes in one pass that feeds both parsing and `corpus_hash`.
@@ -74,6 +79,7 @@ and case targets containing NUL bytes are refused with exit `2`. At the end of
 mid-run edits, deletions, oversize replacements, or symlink swaps are caught. A
 corpus path that is itself a symbolic link used to work and is now refused with
 exit `2`, while symlinked parent directories still work.
+
 Bound local HTTP probe responses and tighten request validation. `request()` now caps
 both normal and `HTTPError` response bodies at 2 MiB (`MAX_RESPONSE_BYTES`) without
 reading past the limit, closes `HTTPError` streams cleanly, still raises
@@ -85,8 +91,10 @@ start with `/`, `?` or `#`, CR, LF or NUL bytes in the base URL, method, path or
 headers (including `Content-Type`), and invalid or zero ports. `port_is_free()`
 validates ports the same way and checks both `127.0.0.1` and `::1` for `localhost`,
 tolerating hosts without IPv6 support so an IPv6-only listener is not reported free.
+
 - Harden `research.claims` against oversized arithmetic, malformed evidence metadata,
   and non-finite or excessively nested JSON.
+
 Harden recorded reproduction replay and fix verification. `replay` now validates
 recorded findings, steps, payloads and expectations before running anything, catches
 workspace path escapes, invalid regular expressions, missing or timed-out commands
@@ -94,6 +102,7 @@ and failed HTTP requests cleanly, and returns `NOT_SUPPORTED` whenever any step 
 malformed or cannot be evaluated rather than crashing or masking the failure. An HTTP
 request that got no usable answer no longer counts for or against a defect, and
 `verify-fix` refuses a finding that lacks a non-empty string fingerprint.
+
 Harden `publication.manifest.consistency` and `publication.package.integrity` against
 malformed manifests, unsafe paths, and malformed images. Unparseable, non-object,
 non-finite, deeply nested, or unreadable `MANIFEST.json` files and malformed entries,
@@ -101,6 +110,7 @@ sizes, or SHA-256 values are now reported as failures instead of ending the chec
 an error; unsafe manifest paths are rejected before disk lookup rather than rewritten;
 and JPEG/PNG dimension parsing handles fill bytes and standalone markers while rejecting
 invalid segment lengths and zero dimensions.
+
 Harden `sast.bandit` and `deps.audit` in `src/howlproof/evaluators/deps.py` so timeouts,
 crashes, unexpected exit codes, empty stdout, and malformed or non-strict JSON never report
 a false `VERIFIED` or bogus finding. Added `_loads_strict_json()` to reject `NaN`,
