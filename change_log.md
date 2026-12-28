@@ -85,6 +85,8 @@ start with `/`, `?` or `#`, CR, LF or NUL bytes in the base URL, method, path or
 headers (including `Content-Type`), and invalid or zero ports. `port_is_free()`
 validates ports the same way and checks both `127.0.0.1` and `::1` for `localhost`,
 tolerating hosts without IPv6 support so an IPv6-only listener is not reported free.
+- Harden `research.claims` against oversized arithmetic, malformed evidence metadata,
+  and non-finite or excessively nested JSON.
 
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
