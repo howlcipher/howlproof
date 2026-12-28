@@ -101,6 +101,14 @@ sizes, or SHA-256 values are now reported as failures instead of ending the chec
 an error; unsafe manifest paths are rejected before disk lookup rather than rewritten;
 and JPEG/PNG dimension parsing handles fill bytes and standalone markers while rejecting
 invalid segment lengths and zero dimensions.
+Harden `sast.bandit` and `deps.audit` in `src/howlproof/evaluators/deps.py` so timeouts,
+crashes, unexpected exit codes, empty stdout, and malformed or non-strict JSON never report
+a false `VERIFIED` or bogus finding. Added `_loads_strict_json()` to reject `NaN`,
+`Infinity`, `-Infinity`, overflowing non-finite floats (`1e309`, `-1e309`), and
+`RecursionError`, validated that `results` and `dependencies` are lists of JSON objects,
+guarded `bandit` exit `1` with empty `results` as `UNAVAILABLE`, attached transcript
+`evidence_refs` to `UNAVAILABLE` outcomes for both checks, and added regression tests in
+`tests/test_deps_evaluator.py`.
 
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
