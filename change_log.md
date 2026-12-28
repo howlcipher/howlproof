@@ -26,6 +26,18 @@ nesting, non-UTF-8 bytes, and `record_digest` errors) without raising; malformed
 JSON now returns `RECORD_TAMPERED` instead of `MISSING`. `howlproof acquire` catches
 `AcquireError` from `log_failure` and reports both the acquisition and logging errors
 with exit `2`.
+Harden ledger file I/O, locking and JSON parsing. `ledger.json` is now opened
+directly with `O_NOFOLLOW` and `O_NONBLOCK` (closing the gap between the symlink
+check and open), and both `ledger.json` and `ledger.lock` are verified to be
+regular files via `fstat` before reading or locking so directories, FIFOs and
+other non-regular files are refused with `LedgerError` without blocking. Ledger
+reads and writes are capped at 16 MiB (`MAX_LEDGER_BYTES`), UTF-8 is decoded
+strictly, non-finite JSON numbers (`NaN`, `Infinity`, `-Infinity` and
+overflowing float literals) are refused on both read and write, and data that
+cannot be serialized as JSON is refused with `LedgerError` while leaving the
+prior ledger intact. Visible change: a directory or FIFO at `ledger.json`, or
+`findings --ledger` pointed at a file, used to read as an empty ledger and now
+fails with exit `2`.
 
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
