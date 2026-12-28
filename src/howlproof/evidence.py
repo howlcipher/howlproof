@@ -230,7 +230,9 @@ class Bundle:
     """Writer and reader for one evaluation's evidence directory."""
 
     def __init__(self, path: Path, run_id: str) -> None:
-        self.path = path
+        # _safe() and seal() compare resolved paths with this one, so a symlinked parent
+        # such as /home must not make every name look like an escape.
+        self.path = path.resolve()
         self.run_id = run_id
 
     # -- creation ---------------------------------------------------------
@@ -407,17 +409,41 @@ class Bundle:
         return result
 
 
+def _has_regular_manifest(directory: Path) -> bool:
+    manifest = directory / "manifest.json"
+    return not manifest.is_symlink() and manifest.is_file()
+
+
+def _is_confined_bundle(candidate: Path, root: Path) -> bool:
+    """Whether a candidate is a real directory directly under an already resolved root."""
+    return (
+        not candidate.is_symlink()
+        and candidate.resolve().parent == root
+        and _has_regular_manifest(candidate)
+    )
+
+
 def find_bundle(root: Path, run_id: str | None = None) -> Path:
-    """Resolve a bundle directory, defaulting to the newest under an evidence root."""
+    """Resolve a bundle directory, defaulting to the newest under an evidence root.
+
+    A named run is that direct child of the root or an error, never another bundle.
+    Symlinked bundles and manifests are refused by name and ignored in discovery.
+    """
     root = root.resolve()
-    if (root / "manifest.json").is_file():
-        return root
-    if run_id:
+    if run_id is not None:
+        if not run_id.strip() or run_id in {".", ".."} or any(c in run_id for c in "/\\\0"):
+            raise BundleError(f"invalid run id {run_id!r}: expected a plain directory name")
         candidate = root / run_id
-        if (candidate / "manifest.json").is_file():
-            return candidate
-        raise BundleError(f"no bundle {run_id} under {root}")
-    bundles = sorted(p for p in root.glob("hp-*") if (p / "manifest.json").is_file())
+        try:
+            confined = _is_confined_bundle(candidate, root)
+        except (OSError, ValueError) as error:  # too long, unreadable or not encodable
+            raise BundleError(f"no readable bundle {run_id!r} under {root}") from error
+        if not confined:
+            raise BundleError(f"no bundle {run_id!r} under {root}")
+        return candidate
+    if _has_regular_manifest(root):
+        return root
+    bundles = sorted(p for p in root.glob("hp-*") if _is_confined_bundle(p, root))
     if not bundles:
         raise BundleError(f"no bundles under {root}")
     return bundles[-1]

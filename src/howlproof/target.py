@@ -220,13 +220,16 @@ class Target:
             relative = Path(entry)
             if relative.is_absolute() or ".." in relative.parts:
                 raise TargetError(f"include_ignored escapes the target: {entry}")
+            if skipped := next((part for part in relative.parts if part in SKIP_DIRS), None):
+                raise TargetError(
+                    f"include_ignored names {entry}, but HowlProof never evaluates {skipped}; "
+                    "remove the entry or copy the files to another directory"
+                )
             candidate = root
             for part in relative.parts:
                 candidate = candidate / part
                 if candidate.is_symlink():
                     raise TargetError(f"include_ignored must not traverse symlinks: {entry}")
-            if SKIP_DIRS & set(relative.parts):
-                continue
             if candidate.is_file():
                 found.add(str(candidate.relative_to(root)))
                 if len(found) > MAX_FILES:

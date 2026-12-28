@@ -13,6 +13,7 @@ an assertion that a defect was repaired: only a re-execution moves a finding for
 
 from __future__ import annotations
 
+import http.client
 import re
 import tempfile
 from dataclasses import dataclass, field
@@ -24,13 +25,116 @@ from howlproof.evidence import Bundle
 from howlproof.model import FindingState
 from howlproof.registry import Context, Registry
 from howlproof.service import ServiceRunner, request
-from howlproof.target import Target, TargetMutatedError
+from howlproof.target import Target, TargetError, TargetMutatedError
 
 SUPPORTED_KINDS = frozenset({"file_probe", "command", "http_request"})
+_COMMAND_EXPECT_KEYS = frozenset({"exit_code", "stdout_contains", "stdout_not_contains"})
+_HTTP_EXPECT_KEYS = frozenset({"status", "status_not", "status_gte", "body_contains"})
+_FILE_COMPARE_EXPECT_KEYS = frozenset({"identical"})
+_FILE_MATCH_EXPECT_KEYS = frozenset({"matches"})
 
 CONFIRMED = "CONFIRMED"
 NOT_REPRODUCED = "NOT_REPRODUCED"
 NOT_SUPPORTED = "NOT_SUPPORTED"
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _step_description(step: dict[str, Any], kind: str) -> str:
+    raw = step.get("description")
+    return raw if isinstance(raw, str) else kind
+
+
+def _error_message(error: BaseException) -> str:
+    text = str(error).strip()
+    return text if text else type(error).__name__
+
+
+def _step_error(outcome: StepOutcome) -> str:
+    raw = outcome.detail.get("error")
+    return str(raw).strip() if raw else ""
+
+
+def _format_step_errors(errors: list[tuple[int, str]]) -> str:
+    joined = "; ".join(f"step {index}: {message}" for index, message in errors)
+    return f"reproduction could not be evaluated ({joined})"
+
+
+def _validate_step(kind: str, payload: dict[str, Any], expect: dict[str, Any]) -> str | None:
+    if not all(isinstance(key, str) for key in expect):
+        return f"{kind} expect keys must be strings"
+    if kind == "command":
+        argv = payload.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(item, str) for item in argv)
+        ):
+            return "command payload 'argv' must be a non-empty list of strings"
+        unknown = sorted(set(expect) - _COMMAND_EXPECT_KEYS)
+        if unknown:
+            return f"unknown command expect key(s): {', '.join(unknown)}"
+        if "exit_code" in expect and not _is_strict_int(expect["exit_code"]):
+            return "command expect 'exit_code' must be an integer"
+        for key in ("stdout_contains", "stdout_not_contains"):
+            if key in expect and not isinstance(expect[key], str):
+                return f"command expect {key!r} must be a string"
+        return None
+    if kind == "http_request":
+        for key in ("method", "path"):
+            if key in payload and not isinstance(payload[key], str):
+                return f"http_request payload {key!r} must be a string"
+        if "raw_body" in payload and not isinstance(payload["raw_body"], (str, bytes)):
+            return "http_request payload 'raw_body' must be a string or bytes"
+        unknown = sorted(set(expect) - _HTTP_EXPECT_KEYS)
+        if unknown:
+            return f"unknown http_request expect key(s): {', '.join(unknown)}"
+        for key in ("status", "status_not", "status_gte"):
+            if key in expect and not _is_strict_int(expect[key]):
+                return f"http_request expect {key!r} must be an integer"
+        if "body_contains" in expect and not isinstance(expect["body_contains"], str):
+            return "http_request expect 'body_contains' must be a string"
+        return None
+    if kind == "file_probe":
+        for key in ("path", "compare_with", "pattern"):
+            if key in payload and not isinstance(payload[key], str):
+                return f"file_probe payload {key!r} must be a string"
+        if "compare_with" in payload and not payload["compare_with"]:
+            return "file_probe payload 'compare_with' must be a non-empty string"
+        for key in ("path", "compare_with"):
+            value = payload.get(key)
+            if isinstance(value, str) and "\x00" in value:
+                return f"file_probe payload {key!r} must not contain NUL bytes"
+        for key in ("identical", "matches"):
+            if key in expect and not isinstance(expect[key], bool):
+                return f"file_probe expect {key!r} must be a boolean"
+        pattern = payload.get("pattern")
+        if pattern:
+            try:
+                re.compile(pattern)
+            except (re.error, OverflowError) as error:
+                return (
+                    "file_probe payload 'pattern' is not a valid regular expression: "
+                    f"{_error_message(error)}"
+                )
+        if payload.get("path") and "pointer" not in payload:
+            allowed = (
+                _FILE_COMPARE_EXPECT_KEYS if "compare_with" in payload else _FILE_MATCH_EXPECT_KEYS
+            )
+            unknown = sorted(set(expect) - allowed)
+            if unknown:
+                return f"unknown file_probe expect key(s): {', '.join(unknown)}"
+            if (
+                "compare_with" not in payload
+                and "matches" in expect
+                and not payload.get("pattern")
+                and "value" not in payload
+            ):
+                return "file_probe expect 'matches' requires a non-empty 'pattern' or 'value'"
+        return None
+    return f"unsupported step kind: {kind}"
 
 
 @dataclass
@@ -67,14 +171,61 @@ class ReplayResult:
 
 def replay(finding: dict[str, Any], target_root: Path, config: ProofConfig) -> ReplayResult:
     """Re-execute a stored reproduction against the artifact as it is now."""
+    if not isinstance(finding, dict):
+        return ReplayResult(
+            NOT_SUPPORTED,
+            "finding record is malformed; expected a mapping",
+            [],
+        )
     reproduction = finding.get("reproduction")
-    if not reproduction:
+    if reproduction is None or reproduction == {}:
         return ReplayResult(
             NOT_SUPPORTED,
             "this finding carries no recorded reproduction; re-verify it with verify-fix",
             [],
         )
-    steps = reproduction.get("steps") or []
+    if not isinstance(reproduction, dict):
+        return ReplayResult(
+            NOT_SUPPORTED,
+            "recorded reproduction is malformed; expected a mapping",
+            [],
+        )
+    steps = reproduction.get("steps")
+    if not isinstance(steps, list):
+        return ReplayResult(
+            NOT_SUPPORTED,
+            "recorded reproduction steps are malformed; expected a list",
+            [],
+        )
+    for index, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            return ReplayResult(
+                NOT_SUPPORTED,
+                f"reproduction step {index} is malformed; expected a mapping",
+                [],
+            )
+        kind = step.get("kind")
+        if not isinstance(kind, str) or not kind:
+            return ReplayResult(
+                NOT_SUPPORTED,
+                f"reproduction step {index} is missing a string kind",
+                [],
+            )
+        payload = step.get("payload")
+        if payload is not None and not isinstance(payload, dict):
+            return ReplayResult(
+                NOT_SUPPORTED,
+                f"reproduction step {index} payload is malformed; expected a mapping",
+                [],
+            )
+        expect = step.get("expect")
+        if expect is not None and not isinstance(expect, dict):
+            return ReplayResult(
+                NOT_SUPPORTED,
+                f"reproduction step {index} expect is malformed; expected a mapping",
+                [],
+            )
+
     unsupported = sorted({s["kind"] for s in steps if s["kind"] not in SUPPORTED_KINDS})
     if unsupported:
         return ReplayResult(
@@ -82,6 +233,28 @@ def replay(finding: dict[str, Any], target_root: Path, config: ProofConfig) -> R
             f"the reproduction uses step kinds replay cannot execute ({', '.join(unsupported)}); "
             "re-verify it with verify-fix, which re-runs the evaluator itself",
             [],
+        )
+
+    preflight_errors: list[tuple[int, str]] = []
+    preflight_outcomes: list[StepOutcome] = []
+    for index, step in enumerate(steps, start=1):
+        kind = step["kind"]
+        description = _step_description(step, kind)
+        payload = step.get("payload") or {}
+        expect = step.get("expect") or {}
+        error = _validate_step(kind, payload, expect)
+        if error is not None:
+            preflight_errors.append((index, error))
+            preflight_outcomes.append(StepOutcome(description, kind, None, {"error": error}))
+        else:
+            preflight_outcomes.append(
+                StepOutcome(description, kind, None, {"note": "not executed due to invalid step"})
+            )
+    if preflight_errors:
+        return ReplayResult(
+            NOT_SUPPORTED,
+            _format_step_errors(preflight_errors),
+            preflight_outcomes,
         )
 
     outcomes: list[StepOutcome] = []
@@ -111,6 +284,18 @@ def replay(finding: dict[str, Any], target_root: Path, config: ProofConfig) -> R
         except TargetMutatedError as error:
             return ReplayResult(NOT_SUPPORTED, str(error), outcomes, integrity_violation=True)
 
+    step_errors = [
+        (index, err)
+        for index, outcome in enumerate(outcomes, start=1)
+        if (err := _step_error(outcome))
+    ]
+    if step_errors:
+        return ReplayResult(
+            NOT_SUPPORTED,
+            _format_step_errors(step_errors),
+            outcomes,
+        )
+
     asserted = [step for step in outcomes if step.matched is not None]
     if not asserted:
         return ReplayResult(
@@ -136,16 +321,24 @@ def _run_step(step: dict[str, Any], target: Target, base_url: str) -> StepOutcom
     kind = step["kind"]
     payload = step.get("payload") or {}
     expect = step.get("expect") or {}
-    description = step.get("description", kind)
+    description = _step_description(step, kind)
+
+    validation_error = _validate_step(kind, payload, expect)
+    if validation_error is not None:
+        return StepOutcome(description, kind, None, {"error": validation_error})
 
     if kind == "file_probe":
         return _file_probe(description, payload, expect, target)
     if kind == "command":
-        argv = payload.get("argv")
-        if not argv:
-            return StepOutcome(description, kind, None, {"note": "no argv recorded"})
-        result = target.run(list(argv), timeout=300)
+        argv = payload["argv"]
+        try:
+            result = target.run(list(argv), timeout=300)
+        except (TargetError, OSError, ValueError) as error:
+            return StepOutcome(description, kind, None, {"error": _error_message(error)})
         detail = result.to_dict()
+        if result.timed_out:
+            detail["error"] = f"command timed out after {result.duration_ms}ms"
+            return StepOutcome(description, kind, None, detail)
         if not expect:
             return StepOutcome(description, kind, None, detail)
         matched = True
@@ -161,17 +354,36 @@ def _run_step(step: dict[str, Any], target: Target, base_url: str) -> StepOutcom
     if kind == "http_request":
         if not base_url:
             return StepOutcome(
-                description, kind, None, {"note": "no service was running for this step"}
+                description,
+                kind,
+                None,
+                {"error": "no service was running for this HTTP step"},
             )
-        response = request(
-            base_url,
-            str(payload.get("method", "POST")),
-            str(payload.get("path", "/")),
-            body=payload.get("body"),
-            raw_body=(payload["raw_body"].encode() if "raw_body" in payload else None),
-        )
+        try:
+            raw_body: bytes | None = None
+            if "raw_body" in payload:
+                raw = payload["raw_body"]
+                raw_body = raw.encode("utf-8") if isinstance(raw, str) else raw
+            response = request(
+                base_url,
+                payload.get("method", "POST"),
+                payload.get("path", "/"),
+                body=payload.get("body"),
+                raw_body=raw_body,
+            )
+        except (http.client.HTTPException, ValueError, TypeError, OSError) as error:
+            return StepOutcome(description, kind, None, {"error": _error_message(error)})
         detail = response.to_dict()
+        err_text = str(response.error).strip() if response.error else ""
+        if err_text or not _is_strict_int(response.status) or response.status <= 0:
+            detail["error"] = (
+                err_text or f"HTTP request returned no usable status ({response.status!r})"
+            )
+            return StepOutcome(description, kind, None, detail)
         if not expect:
+            return StepOutcome(description, kind, None, detail)
+        if "body_contains" in expect and not isinstance(response.body, str):
+            detail["error"] = "HTTP response body is not text"
             return StepOutcome(description, kind, None, detail)
         matched = True
         if "status" in expect:
@@ -183,13 +395,28 @@ def _run_step(step: dict[str, Any], target: Target, base_url: str) -> StepOutcom
         if "body_contains" in expect:
             matched = matched and expect["body_contains"] in response.body
         return StepOutcome(description, kind, matched, detail)
-    return StepOutcome(description, kind, None, {"note": "unsupported step kind"})
+    return StepOutcome(description, kind, None, {"error": f"unsupported step kind: {kind}"})
 
 
 def _file_probe(
     description: str, payload: dict[str, Any], expect: dict[str, Any], target: Target
 ) -> StepOutcome:
-    path = str(payload.get("path") or "")
+    raw_path = payload.get("path")
+    if raw_path is not None and not isinstance(raw_path, str):
+        return StepOutcome(
+            description,
+            "file_probe",
+            None,
+            {"error": "file_probe payload 'path' must be a string"},
+        )
+    path = raw_path or ""
+    if "\x00" in path:
+        return StepOutcome(
+            description,
+            "file_probe",
+            None,
+            {"error": "file_probe payload 'path' must not contain NUL bytes"},
+        )
     # An empty path is absent everywhere, so it must never count as an observation.
     if not path:
         return StepOutcome(
@@ -206,15 +433,38 @@ def _file_probe(
             {"note": "the step describes a write that replay never performs"},
         )
     if "compare_with" in payload:
-        other = str(payload["compare_with"])
-        if not (target.exists(path) and target.exists(other)):
+        other = payload["compare_with"]
+        if not isinstance(other, str) or not other:
             return StepOutcome(
                 description,
                 "file_probe",
-                expect.get("identical") is False,
+                None,
+                {"error": "file_probe payload 'compare_with' must be a non-empty string"},
+            )
+        if "\x00" in other:
+            return StepOutcome(
+                description,
+                "file_probe",
+                None,
+                {"error": "file_probe payload 'compare_with' must not contain NUL bytes"},
+            )
+        try:
+            left_exists = target.exists(path)
+            right_exists = target.exists(other)
+        except (TargetError, OSError, ValueError) as error:
+            return StepOutcome(description, "file_probe", None, {"error": _error_message(error)})
+        if not (left_exists and right_exists):
+            matched = expect["identical"] is False if "identical" in expect else None
+            return StepOutcome(
+                description,
+                "file_probe",
+                matched,
                 {"note": "one of the compared files is absent"},
             )
-        identical = target.read_bytes(path) == target.read_bytes(other)
+        try:
+            identical = target.read_bytes(path) == target.read_bytes(other)
+        except (TargetError, OSError, ValueError) as error:
+            return StepOutcome(description, "file_probe", None, {"error": _error_message(error)})
         if "identical" in expect:
             return StepOutcome(
                 description,
@@ -223,15 +473,54 @@ def _file_probe(
                 {"identical": identical},
             )
         return StepOutcome(description, "file_probe", None, {"identical": identical})
-    if not target.exists(path):
-        matched = expect.get("matches") is False if "matches" in expect else None
+    compiled: re.Pattern[str] | None = None
+    if "pattern" in payload:
+        pattern = payload["pattern"]
+        if not isinstance(pattern, str):
+            return StepOutcome(
+                description,
+                "file_probe",
+                None,
+                {"error": "file_probe payload 'pattern' must be a string"},
+            )
+        if pattern:
+            try:
+                compiled = re.compile(pattern)
+            except (re.error, OverflowError) as error:
+                message = (
+                    "file_probe payload 'pattern' is not a valid regular expression: "
+                    f"{_error_message(error)}"
+                )
+                return StepOutcome(description, "file_probe", None, {"error": message})
+    try:
+        present = target.exists(path)
+    except (TargetError, OSError, ValueError) as error:
+        return StepOutcome(description, "file_probe", None, {"error": _error_message(error)})
+    if not present:
+        if compiled is None and "value" not in payload and "matches" in expect:
+            return StepOutcome(
+                description,
+                "file_probe",
+                None,
+                {"error": "file_probe expect 'matches' requires a non-empty 'pattern' or 'value'"},
+            )
+        matched = expect["matches"] is False if "matches" in expect else None
         return StepOutcome(description, "file_probe", matched, {"note": f"{path} is absent"})
-    content = target.read_text(path)
-    pattern = str(payload.get("pattern", ""))
-    if pattern:
-        found = re.search(pattern, content) is not None
+    try:
+        content = target.read_text(path)
+    except (TargetError, OSError, ValueError) as error:
+        return StepOutcome(description, "file_probe", None, {"error": _error_message(error)})
+    if compiled is not None:
+        found = compiled.search(content) is not None
     elif "value" in payload:
         found = str(payload["value"]) in content
+    elif "matches" in expect:
+        return StepOutcome(
+            description,
+            "file_probe",
+            None,
+            {"error": "file_probe expect 'matches' requires a non-empty 'pattern' or 'value'"},
+        )
     else:
         return StepOutcome(description, "file_probe", None, {"note": "no pattern recorded"})
     if "matches" in expect:
@@ -273,6 +562,14 @@ def verify_fix(
 
     if not recorded_tree_digest:
         raise FixRefused("an original tree digest is required to verify a claimed fix")
+    if not isinstance(finding, dict):
+        raise FixRefused(
+            "a finding mapping with a non-empty string fingerprint is required "
+            "to verify a claimed fix"
+        )
+    fingerprint = finding.get("fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint.strip():
+        raise FixRefused("a non-empty string fingerprint is required to verify a claimed fix")
     with tempfile.TemporaryDirectory(prefix="howlproof-fixcheck-") as scratch:
         probe = Target.prepare(target_root, Path(scratch) / "probe", config.include_ignored)
         current = probe.digest_before
@@ -295,7 +592,6 @@ def verify_fix(
         allow_network=allow_network,
         config_source=f"verify-fix for {finding.get('id')}",
     )
-    fingerprint = finding.get("fingerprint")
     still = [f for f in result["findings"] if f.get("fingerprint") == fingerprint]
     relevant = [
         c

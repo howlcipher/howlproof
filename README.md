@@ -76,6 +76,10 @@ howlproof findings /tmp/proof
 howlproof report /tmp/proof
 ```
 
+`findings` and `report` accept a bundle or an evidence root. For an evidence root they
+read the `hp-*` bundle whose name sorts last, which is the newest by its timestamp in
+seconds, and ignore symlinked bundle directories and symlinked manifests.
+
 `tests/fixtures/vulnerable_app` is a deliberately defective artifact in this
 repository. With the required tooling available, the evaluation exits `30` and
 reports planted defects across credentials, workflows, markup, documentation,
@@ -159,7 +163,12 @@ erase another evaluation or an accepted risk. New identifiers are unique across
 artifacts within an evidence root. Existing identifiers are preserved; ambiguous
 legacy IDs are refused rather than silently attributed to the first artifact.
 Ledger writes currently require a local POSIX filesystem with working file locks;
-Windows and network filesystem durability are not established.
+Windows and network filesystem durability are not established. Both `ledger.json`
+and `ledger.lock` must be regular files (final-component symlinks, directories,
+FIFOs and other non-regular files are refused), ledger reads and writes are limited
+to 16 MiB of UTF-8 JSON, non-finite numbers (`NaN`, `Infinity`, `-Infinity` and
+overflowing literals) are rejected, and data that cannot be serialized as JSON is
+refused with `LedgerError` while leaving any prior ledger intact.
 
 `CONFIRMED` confidence is reserved for findings whose defect was directly
 observed, and the model refuses to construct one without a recorded reproduction.
@@ -373,7 +382,7 @@ howlproof replay-fixed \
   copy, or when the evaluation reports that it saw a Git work tree. The same
   applies to a build output that the contract adds with `include_ignored`, when
   Git does not hold it at that revision, and to a file in a directory that
-  HowlProof skips (such as `node_modules`), even when `include_ignored` names it.
+  HowlProof skips (such as `node_modules`), which `include_ignored` cannot add.
 - Without `--config` the contract recorded in the historical bundle is used. If
   that contains a redacted value, the item is `INCONCLUSIVE` and nothing is
   replayed or evaluated for it; pass the contract with `--config`. A seed header
@@ -495,8 +504,10 @@ In a Git work tree the target's files are those Git tracks or would add, so
 ignored files are left out unless `include_ignored` names them. When Git reports
 the target directory itself as ignored by an enclosing repository, every file in
 it is read as for a plain directory and no commit is recorded. In both cases the
-directories that HowlProof skips (such as `node_modules`) stay out even when
-`include_ignored` names them. An `include_ignored` entry must be a non-blank relative
+directories that HowlProof skips (such as `node_modules`) stay out, also inside a
+directory that `include_ignored` names. An entry that names a skipped directory, or
+a path in one, is refused with a target error, so that no file is left out without a
+word. An `include_ignored` entry must be a non-blank relative
 path with no NUL byte, no `..` traversal and no symlink component (even to a target
 inside the artifact); blank, NUL, absolute and `..` entries are refused when the
 configuration loads (as well as during target preparation), while symlinks are
@@ -870,7 +881,8 @@ bundle into Plane's existing reconciler:
 howlproof plane /absolute/path/to/proof/hp-RUN-ID --run-dir /tmp/plane-proof-run
 ```
 
-The run directory must be new and outside the bundle. The command verifies bundle
+The run directory must be new, outside the bundle and not a symbolic link
+(symlinked parent directories are accepted). The command verifies bundle
 integrity before invoking `howlplane reconcile`, records the advisory verdict,
 command, original result (including unavailable checks), exit codes and report,
 and times out after 120 seconds. Use `--timeout`
@@ -915,6 +927,9 @@ forecasts and judgments are REQUIRES_EXTERNAL_VALIDATION, hypotheses and uncited
 are INCONCLUSIVE, and an empty acceptance contract still yields INSUFFICIENT_EVIDENCE.
 Sourced claims reach SUPPORTED/REFUTED only on evidence whose bytes were observed by
 `howlproof acquire` (pass `--acquisition-store`); declared independence confers nothing.
+`howlproof acquire --file` reads only bounded regular files, and the acquisition store
+refuses symlinks, special files, oversized records (over 256 KiB), and non-finite JSON
+numbers below the store root on write and verification.
 
 Pass `--scope-file PATH` to `howlproof evaluate` to bind a caller-owned
 JSON scope object into the sealed bundle (`scope.json` and manifest
@@ -943,14 +958,25 @@ trusted public keys independently of received evidence. OpenSSH `ssh-keygen`
 with SSH signature support is required. Signing never selects an ambient key;
 protected keys need an already-authorized SSH agent. Interactive prompts are
 disabled and operations have a 30-second deadline. Output must be a new file
-outside the bundle and evaluated target; signatures do not alter sealed bundles.
+outside the bundle and evaluated target (checked against both `result.json` and
+`target.json`); signatures do not alter sealed bundles. The signing key,
+signature and allowed-signers inputs must be existing regular files (symlinks to
+them and symlinked parent directories are allowed), so directories, FIFOs and
+process substitution such as `<(...)` are refused. The bundle `manifest.json`
+must be a regular non-symlink file of at most 16 MiB, signatures are bounded to
+64,000 bytes, and signer identities cannot be blank, start with `-`, or contain
+control characters.
 
 Verification checks both bundle integrity and the signature in the
 `howlproof-evidence` namespace. Exit 0 authenticates the recorded evidence; the
 JSON still carries its original advisory verdict. It does not establish that
 an old run describes today's target, detector accuracy, or permission to promote.
-Invalid signatures return 4; missing/invalid input follows the usual CLI errors.
-Key issuance, revocation and allowed-signers maintenance belong to the consumer.
+Invalid signatures, invalid identities, outputs inside the bundle or target, and
+missing or non-regular key, signature or allowed-signers files return 4
+(`SignatureError`, including a missing signature file, which previously exited
+2). A missing, symlinked, non-regular, oversized or tampered manifest returns 2,
+as does an existing output file or symlink. Key issuance, revocation and
+allowed-signers maintenance belong to the consumer.
 
 For authenticated Plane ingestion, pass `--signature`, `--allowed-signers` and
 `--identity` together to `howlproof plane`. Authentication must succeed before

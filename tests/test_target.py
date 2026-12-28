@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -169,8 +170,6 @@ def _repo_with_ignored(root: Path) -> Path:
     ("entries", "expected"),
     [
         (["."], [".gitignore", "app.py", "dist/out.js"]),
-        ([".git"], [".gitignore", "app.py"]),
-        (["node_modules/pkg"], [".gitignore", "app.py"]),
         (["dist"], [".gitignore", "app.py", "dist/out.js"]),
     ],
 )
@@ -354,6 +353,32 @@ def test_include_ignored_refuses_invalid_and_symlink_entries(tmp_path, case, exp
     with pytest.raises(TargetError, match=expected_message):
         Target.prepare(repo, workspace, include_ignored=[entry])
     assert not workspace.exists()
+
+
+@pytest.mark.parametrize(
+    "entry", [".git", "node_modules", "node_modules/pkg", "./dist/node_modules/", ".venv/missing"]
+)
+def test_an_entry_in_a_skipped_directory_is_refused_and_not_dropped(tmp_path, capsys, entry):
+    repo = _repo_with_ignored(tmp_path / "repo")
+    for directory in ("node_modules/pkg", "dist/node_modules"):
+        (repo / directory).mkdir(parents=True)
+        (repo / directory / "dep.js").write_text("y\n", encoding="utf-8")
+    skipped = next(part for part in Path(entry).parts if part in SKIP_DIRS)
+
+    workspace = tmp_path / "workspace"
+    with pytest.raises(TargetError, match=f"never evaluates {re.escape(skipped)};"):
+        Target.prepare(repo, workspace, include_ignored=["dist", entry])
+    assert not workspace.exists()
+
+    config = tmp_path / "howlproof.yaml"
+    config.write_text(
+        "schema_version: 1\nartifact: named\nprofiles: [secrets.scan]\n"
+        f"include_ignored: [{entry}]\n",
+        encoding="utf-8",
+    )
+    command = ["evaluate", str(repo), "--config", str(config), "--json"]
+    assert main([*command, "--evidence-root", str(tmp_path / "proof")]) == 2
+    assert "never evaluates" in json.loads(capsys.readouterr().err)["error"]
 
 
 def test_include_ignored_does_not_follow_or_copy_links_inside_directory(tmp_path, monkeypatch):
