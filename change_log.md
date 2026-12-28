@@ -64,6 +64,16 @@ symlink or hard link cannot redirect writes outside the run directory. A symlink
 `reconciliation.md` is rejected as a missing report, the final permission-tightening
 pass skips symlinks and non-regular files so symlink targets are never chmodded, and
 boolean or non-numeric `timeout` values are rejected with `ValueError`.
+Harden calibration corpus reading and verification. `read_corpus` and `calibrate`
+now open the corpus with `O_NOFOLLOW` and `O_NONBLOCK`, require a regular file, and
+read at most `256000` bytes in one pass that feeds both parsing and `corpus_hash`.
+FIFOs, directories, oversize files, invalid UTF-8, malformed or deeply nested JSON,
+non-finite JSON constants (`NaN`, `Infinity`, `-Infinity`), non-object JSON roots,
+and case targets containing NUL bytes are refused with exit `2`. At the end of
+`calibrate`, the corpus is re-read through the same bounded regular-file path so
+mid-run edits, deletions, oversize replacements, or symlink swaps are caught. A
+corpus path that is itself a symbolic link used to work and is now refused with
+exit `2`, while symlinked parent directories still work.
 
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as

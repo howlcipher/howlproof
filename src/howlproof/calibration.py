@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +17,7 @@ from howlproof.model import digest_bytes
 from howlproof.registry import Registry
 
 STATIC_EVALUATORS = Literal["secrets.scan", "ci.supplychain", "markup.escaping", "release.version"]
+MAX_CORPUS_BYTES = 256_000
 
 
 class CalibrationCase(StrictModel):
@@ -25,6 +29,8 @@ class CalibrationCase(StrictModel):
     @field_validator("target")
     @classmethod
     def relative_target(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("corpus targets must not contain NUL bytes")
         if Path(value).is_absolute() or ".." in Path(value).parts:
             raise ValueError("corpus targets must be relative paths inside its directory")
         return value
@@ -55,10 +61,54 @@ class Corpus(StrictModel):
         return self
 
 
+def _read_corpus_bytes(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError("corpus must not be a symbolic link") from error
+        if error.errno in {errno.EISDIR, errno.ENXIO}:
+            raise ValueError("corpus must be a regular file") from error
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("corpus must be a regular file")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, MAX_CORPUS_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_CORPUS_BYTES:
+                raise ValueError(f"corpus exceeds {MAX_CORPUS_BYTES} bytes")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"corpus contains unsupported JSON constant: {token}")
+
+
+def _parse_corpus(raw: bytes) -> Corpus:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"corpus is not valid UTF-8: {error}") from error
+    try:
+        data = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, RecursionError) as error:
+        raise ValueError(f"corpus is not valid JSON: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError("corpus must be a JSON object")  # noqa: TRY004
+    return Corpus.model_validate(data)
+
+
 def read_corpus(path: Path) -> Corpus:
-    if path.stat().st_size > 256_000:
-        raise ValueError("corpus exceeds 256000 bytes")
-    return Corpus.model_validate(json.loads(path.read_text()))
+    return _parse_corpus(_read_corpus_bytes(path))
 
 
 def score(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -96,9 +146,10 @@ def score(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def calibrate(corpus_path: Path, evidence_root: Path, registry: Registry) -> dict[str, Any]:
-    corpus_path = corpus_path.resolve()
-    corpus_hash = digest_bytes(corpus_path.read_bytes())
-    corpus = read_corpus(corpus_path)
+    corpus_path = corpus_path.parent.resolve() / corpus_path.name
+    raw = _read_corpus_bytes(corpus_path)
+    corpus_hash = digest_bytes(raw)
+    corpus = _parse_corpus(raw)
     rows = []
     for case in corpus.cases:
         target = (corpus_path.parent / case.target).resolve()
@@ -147,7 +198,11 @@ def calibrate(corpus_path: Path, evidence_root: Path, registry: Registry) -> dic
                 "checks": result["checks"],
             }
         )
-    if digest_bytes(corpus_path.read_bytes()) != corpus_hash:
+    try:
+        final_raw = _read_corpus_bytes(corpus_path)
+    except (OSError, ValueError) as error:
+        raise ValueError("the corpus labels changed during calibration") from error
+    if digest_bytes(final_raw) != corpus_hash:
         raise ValueError("the corpus labels changed during calibration")
     return {
         "schema": "howlproof.calibration/v1",
