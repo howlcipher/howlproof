@@ -8,6 +8,7 @@ the same as a clean one.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any, ClassVar
 
 from howlproof.evaluators import pyenv
@@ -16,18 +17,52 @@ from howlproof.model import Adversary, Confidence, Severity
 from howlproof.registry import Context, Evaluator, Outcome
 
 
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    parsed = float(raw)
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite JSON float: {raw}")
+    return parsed
+
+
+def _loads_strict_json(text: str) -> Any:
+    """Parse strict RFC 8259 JSON, rejecting non-finite numbers and deep recursion."""
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_constant,
+            parse_float=_parse_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
+
+
 def _report(stdout: str, key: str) -> tuple[dict[str, Any], str]:
     """A tool's JSON report, or why its output cannot be read as one.
 
     Unreadable output must never be taken for an empty, and so clean, report.
     """
+    stripped = stdout.strip()
+    if not stripped:
+        return {}, "its output is not JSON"
     try:
-        report = json.loads(stdout)
-    except (ValueError, RecursionError):
+        report = _loads_strict_json(stripped)
+    except ValueError:
         return {}, "its output is not JSON"
     if not isinstance(report, dict) or not isinstance(report.get(key), list):
         return {}, f"its output has no {key} list"
+    if not all(isinstance(item, dict) for item in report[key]):
+        return {}, f"its output has malformed {key} entries"
     return report, ""
+
+
+def _unavailable_with_evidence(evaluator: Evaluator, reason: str, ref: str) -> Outcome:
+    check = evaluator.unavailable(reason)
+    check.evidence_refs = [ref]
+    return Outcome(checks=[check])
 
 
 def _first_three(items: list[str]) -> str:
@@ -82,9 +117,27 @@ class DependencyAudit(Evaluator):
             "about undisclosed vulnerabilities or non-Python dependencies"
         )
         if result.timed_out:
-            return Outcome(checks=[self.unavailable("pip-audit did not finish within 900s")])
+            return _unavailable_with_evidence(self, "pip-audit did not finish within 900s", ref)
         report, problem = _report(result.stdout, "dependencies")
-        dependencies = [row for row in report.get("dependencies", []) if isinstance(row, dict)]
+        if problem:
+            return _unavailable_with_evidence(
+                self,
+                "pip-audit did not give a usable report, so the dependencies were not "
+                f"all audited: {problem}",
+                ref,
+            )
+        dependencies: list[dict[str, Any]] = report["dependencies"]
+        for dependency in dependencies:
+            if "vulns" not in dependency:
+                continue
+            vulns = dependency["vulns"]
+            if not isinstance(vulns, list) or not all(isinstance(v, dict) for v in vulns):
+                return _unavailable_with_evidence(
+                    self,
+                    "pip-audit did not give a usable report, so the dependencies were not "
+                    "all audited: its output has malformed vulns entries",
+                    ref,
+                )
         vulnerable = [dependency for dependency in dependencies if dependency.get("vulns")]
         # The artifact's own editable install is skipped on purpose.
         unread = [
@@ -92,23 +145,21 @@ class DependencyAudit(Evaluator):
             for row in dependencies
             if row.get("skip_reason") and "editable" not in str(row["skip_reason"])
         ]
-        if not problem and not vulnerable:
-            if result.exit_code != 0:
-                problem = f"it exited with status {result.exit_code} and named no advisory"
-            elif unread:
-                problem = _first_three(unread)
-        if problem:
-            return Outcome(
-                checks=[
-                    self.unavailable(
-                        f"pip-audit did not give a usable report, so the dependencies were not "
-                        f"all audited: {problem}"
-                    )
-                ]
-            )
-        if unread:
-            limitation = f"some dependencies were not audited; {limitation}"
         if not vulnerable:
+            if not result.ok:
+                return _unavailable_with_evidence(
+                    self,
+                    "pip-audit did not give a usable report, so the dependencies were not "
+                    f"all audited: it exited with status {result.exit_code} and named no advisory",
+                    ref,
+                )
+            if unread:
+                return _unavailable_with_evidence(
+                    self,
+                    "pip-audit did not give a usable report, so the dependencies were not "
+                    f"all audited: {_first_three(unread)}",
+                    ref,
+                )
             return Outcome(
                 checks=[
                     self.verified(
@@ -118,6 +169,8 @@ class DependencyAudit(Evaluator):
                     )
                 ]
             )
+        if unread:
+            limitation = f"some dependencies were not audited; {limitation}"
         names = ", ".join(sorted({str(d.get("name")) for d in vulnerable})) or "unnamed packages"
         return Outcome(
             checks=[
@@ -200,36 +253,47 @@ class StaticAnalysis(Evaluator):
             "bandit's pattern catalogue at medium severity and above; it finds known shapes of "
             "insecure code, not logic or authority flaws"
         )
-        report, problem = _report(result.stdout, "results")
         # bandit exits 1 when it has findings; anything else means it did not run to its end.
         if result.timed_out:
-            problem = "it did not finish within 900s"
-        elif result.exit_code not in (0, 1):
-            problem = f"it exited with status {result.exit_code}: {result.stderr.strip()[-300:]}"
-        issues = report.get("results", [])
+            return _unavailable_with_evidence(self, "bandit did not finish within 900s", ref)
+        if result.exit_code not in (0, 1):
+            detail = result.stderr.strip()[-300:]
+            suffix = f": {detail}" if detail else ""
+            return _unavailable_with_evidence(
+                self,
+                f"bandit did not give a usable report on {source}, so it was not "
+                f"analysed: it exited with status {result.exit_code}{suffix}",
+                ref,
+            )
+        report, problem = _report(result.stdout, "results")
+        if problem:
+            return _unavailable_with_evidence(
+                self,
+                f"bandit did not give a usable report on {source}, so it was not "
+                f"analysed: {problem}",
+                ref,
+            )
+        issues: list[dict[str, Any]] = report["results"]
         errors = report.get("errors") or []
         unparsed = [
             str(error.get("filename")) if isinstance(error, dict) else str(error)
             for error in (errors if isinstance(errors, list) else [errors])
         ]
-        if not problem and unparsed and not issues:
-            problem = f"it could not parse {_first_three(unparsed)}"
-        if problem:
-            return Outcome(
-                checks=[
-                    self.unavailable(
-                        f"bandit did not give a usable report on {source}, so it was not "
-                        f"analysed: {problem}"
-                    )
-                ]
-            )
-        unread = [f"bandit could not parse {name}" for name in unparsed]
-        if unread:
-            limitation = (
-                f"bandit could not parse {len(unread)} file(s), which were not analysed; "
-                f"{limitation}"
-            )
         if not issues:
+            if result.exit_code == 1:
+                return _unavailable_with_evidence(
+                    self,
+                    f"bandit did not give a usable report on {source}, so it was not "
+                    "analysed: it exited with status 1 and reported no findings",
+                    ref,
+                )
+            if unparsed:
+                return _unavailable_with_evidence(
+                    self,
+                    f"bandit did not give a usable report on {source}, so it was not "
+                    f"analysed: it could not parse {_first_three(unparsed)}",
+                    ref,
+                )
             return Outcome(
                 checks=[
                     self.verified(
@@ -238,6 +302,12 @@ class StaticAnalysis(Evaluator):
                         evidence_refs=[ref],
                     )
                 ]
+            )
+        unread = [f"bandit could not parse {name}" for name in unparsed]
+        if unread:
+            limitation = (
+                f"bandit could not parse {len(unread)} file(s), which were not analysed; "
+                f"{limitation}"
             )
         return Outcome(
             checks=[
