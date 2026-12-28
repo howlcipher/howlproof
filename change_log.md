@@ -94,6 +94,13 @@ and failed HTTP requests cleanly, and returns `NOT_SUPPORTED` whenever any step 
 malformed or cannot be evaluated rather than crashing or masking the failure. An HTTP
 request that got no usable answer no longer counts for or against a defect, and
 `verify-fix` refuses a finding that lacks a non-empty string fingerprint.
+Harden `publication.manifest.consistency` and `publication.package.integrity` against
+malformed manifests, unsafe paths, and malformed images. Unparseable, non-object,
+non-finite, deeply nested, or unreadable `MANIFEST.json` files and malformed entries,
+sizes, or SHA-256 values are now reported as failures instead of ending the check with
+an error; unsafe manifest paths are rejected before disk lookup rather than rewritten;
+and JPEG/PNG dimension parsing handles fill bytes and standalone markers while rejecting
+invalid segment lengths and zero dimensions.
 
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
