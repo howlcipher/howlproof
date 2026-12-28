@@ -87,6 +87,13 @@ validates ports the same way and checks both `127.0.0.1` and `::1` for `localhos
 tolerating hosts without IPv6 support so an IPv6-only listener is not reported free.
 - Harden `research.claims` against oversized arithmetic, malformed evidence metadata,
   and non-finite or excessively nested JSON.
+Harden recorded reproduction replay and fix verification. `replay` now validates
+recorded findings, steps, payloads and expectations before running anything, catches
+workspace path escapes, invalid regular expressions, missing or timed-out commands
+and failed HTTP requests cleanly, and returns `NOT_SUPPORTED` whenever any step is
+malformed or cannot be evaluated rather than crashing or masking the failure. An HTTP
+request that got no usable answer no longer counts for or against a defect, and
+`verify-fix` refuses a finding that lacks a non-empty string fingerprint.
 
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
