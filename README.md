@@ -76,6 +76,10 @@ howlproof findings /tmp/proof
 howlproof report /tmp/proof
 ```
 
+`findings` and `report` accept a bundle or an evidence root. For an evidence root they
+read the `hp-*` bundle whose name sorts last, which is the newest by its timestamp in
+seconds, and ignore symlinked bundle directories and symlinked manifests.
+
 `tests/fixtures/vulnerable_app` is a deliberately defective artifact in this
 repository. With the required tooling available, the evaluation exits `30` and
 reports planted defects across credentials, workflows, markup, documentation,

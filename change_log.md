@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Keep evidence bundles inside their directory without refusing valid ones. A `Bundle`
+constructed under a symlinked parent, such as `/home` on Fedora Atomic, no longer
+reports every file as an escape. `find_bundle` accepts a run id only when it names a
+real directory directly under the evidence root, and never returns another bundle in
+its place. An empty id, a path, a symlinked bundle or a symlinked manifest is a
+`BundleError`. When no run is named, symlinked `hp-*` directories and symlinked manifests
+are ignored, so a command given an evidence root no longer reads through them.
+
 Stop accepting an HTML entity as protection inside a JavaScript string.
 `markup.escaping`, now version 4, reports an escaper that writes the single quote as
 `&#39;` when its output stands in a string of an inline event handler, since the
