@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Stop dropping text after an arrow such as `<-(D)---` in an acquired source. A source with
+no recorded content type is reduced from markup to text, and every `<` counted as the start
+of a tag, so everything up to the next `>` was lost: 78 percent of RFC 9449 and 54 percent
+of RFC 7636. A phrase in the lost part was reported as not found, and a true claim as
+`REFUTED`. As in HTML, only a `<` before a letter, `/`, `!` or `?` opens markup now. The
+content of a `<script>` after such an arrow is no longer taken for source text either.
 Keep `include_ignored` inside the same bounds as the rest of target discovery.
 Directories that HowlProof skips (`.git`, `.venv`, `node_modules`, `__pycache__`,
 `.mypy_cache`) are no longer traversed or included. An `include_ignored` entry that

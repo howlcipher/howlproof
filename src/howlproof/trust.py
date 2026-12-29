@@ -149,6 +149,9 @@ def source_text(raw: bytes, content_type: str | None = None) -> str:
     return text
 
 
+_OPENS_MARKUP = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/!?")
+
+
 def _strip_markup(text: str) -> str:
     """Reduce markup to its text in one left-to-right pass.
 
@@ -165,6 +168,11 @@ def _strip_markup(text: str) -> str:
             out.append(text[i:])
             break
         out.append(text[i:j])
+        # As in HTML: any other "<" is text, such as the arrow "<-(D)---" of a diagram.
+        if text[j + 1 : j + 2] not in _OPENS_MARKUP:
+            out.append("<")
+            i = j + 1
+            continue
         for tag in ("script", "style"):
             if lower.startswith("<" + tag, j):
                 end = lower.find("</" + tag, j)

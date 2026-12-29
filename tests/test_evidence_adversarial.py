@@ -68,6 +68,24 @@ def test_a_bundle_cannot_cite_an_unbounded_number_of_evidence_records(tmp_path):
     assert "at most" in outcome.checks[0].reason
 
 
+@pytest.mark.parametrize("content_type", [None, "", "text/html"])
+def test_an_arrow_of_a_text_diagram_does_not_swallow_the_text_after_it(content_type):
+    """A registered file has no content type, and `<-(D)---` opens no tag in HTML either."""
+    page = (
+        b"|<-(D)------ Token ----|\n\nThe verifier has 43 characters. a <= b <3\n\nSee <b>this</b>."
+    )
+    text = " ".join(source_text(page, content_type).split())
+    assert "The verifier has 43 characters. a <= b <3" in text
+    assert text.endswith("See this .")
+
+
+@pytest.mark.parametrize(
+    "hidden", ["<!-- 42 ms -->", "<?php 42 ms ?>", "<script>42 ms</script>", "</ 42 ms>"]
+)
+def test_what_a_reader_of_the_page_does_not_see_is_still_no_source_text(hidden):
+    assert "42" not in source_text(f"<- before {hidden} after".encode())
+
+
 def test_total_source_text_is_budgeted_and_overflow_is_unverifiable(tmp_path, store, monkeypatch):
     monkeypatch.setattr(research, "MAX_TOTAL_SOURCE_CHARS", 120)
     root = tmp_path / "bundle"
