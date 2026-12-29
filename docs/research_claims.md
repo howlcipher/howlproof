@@ -133,7 +133,8 @@ At most 200 evidence entries and 500 claims per bundle; a stored artifact larger
 refused (`TOO_LARGE`); retained source text across one bundle is capped at 32 M characters and
 overflow is reported `SOURCE_BUDGET_EXCEEDED` (unverifiable, never silently dropped). Markup is
 reduced to text in a single linear pass: a regex-based stripper took 17 s on 200 KB of `<`, so a
-hostile page could stall an evaluation. Regression tests cover it.
+hostile page could stall an evaluation. A `<` that
+opens no markup in HTML, such as the arrow of a text diagram, stays text. Regression tests cover it.
 
 ## Known limits (asserted in `tests/test_evidence_adversarial.py`)
 
