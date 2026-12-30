@@ -23,6 +23,26 @@ from howlproof.model import Adversary, Confidence, Reproduction, ReproductionSte
 from howlproof.registry import Context, Evaluator, Outcome
 from howlproof.service import request
 
+#: Starts the browser. The package can be there without the browser that its version needs.
+BROWSER_PROBE = [
+    sys.executable,
+    "-c",
+    """
+import sys
+try:
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        print("chromium", browser.version)
+        browser.close()
+except ImportError:
+    sys.exit("playwright is not importable")
+except Exception as error:
+    sys.exit("no browser starts; try `python -m playwright install chromium`: "
+             + " ".join(str(error).split())[:160])
+""",
+]
+
 HREF = re.compile(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 ID_ATTRIBUTE = re.compile(r"""\bid\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -290,9 +310,7 @@ class WebResponsive(_WebEvaluator):
 
     id = "web.responsive"
     adversary = Adversary.OPERATOR
-    tools: ClassVar[dict[str, list[str]]] = {
-        "playwright": [sys.executable, "-c", "import playwright.sync_api"]
-    }
+    tools: ClassVar[dict[str, list[str]]] = {"playwright": BROWSER_PROBE}
 
     def evaluate(self, context: Context) -> Outcome:
         try:
@@ -425,9 +443,7 @@ class DomInjection(Evaluator):
 
     id = "web.dom_injection"
     adversary = Adversary.SECURITY
-    tools: ClassVar[dict[str, list[str]]] = {
-        "playwright": [sys.executable, "-c", "import playwright.sync_api"]
-    }
+    tools: ClassVar[dict[str, list[str]]] = {"playwright": BROWSER_PROBE}
 
     def applicable(self, context: Context) -> tuple[bool, str]:
         injection = context.config.injection

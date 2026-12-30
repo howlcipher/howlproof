@@ -834,7 +834,11 @@ pytest -q -k dom_injection      # the browser-level injection check, both ways
 
 The browser-dependent tests fail rather than skip when no browser is installed.
 A check that never ran is not a pass, and a skip is the kind of thing nobody
-notices.
+notices. A run with failures says at its end when no browser starts, and `howlproof doctor`
+says it for an installation. After an update of Playwright, install its browser again.
+
+Test files can run in parallel processes. The files that start the fixture applications
+wait for each other, because these applications have fixed ports.
 
 ## Development
 

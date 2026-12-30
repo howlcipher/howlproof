@@ -271,11 +271,15 @@ class ServiceRunner:
                 self.running = True
                 self._seed()
             else:
+                ended = self.process.poll()
+                self.stop()
                 self.note = (
                     f"service did not become ready at {self.config.ready_path} within "
                     f"{self.config.ready_timeout_seconds}s"
+                    if ended is None
+                    else f"service ended with exit code {ended} before it answered at "
+                    f"{self.config.ready_path}{self._last_words()}"
                 )
-                self.stop()
         except BaseException:
             self.stop()
             raise
@@ -332,6 +336,11 @@ class ServiceRunner:
             pass
         finally:
             stream.close()
+
+    def _last_words(self) -> str:
+        """The last line that the service printed, which is where an error names itself."""
+        lines = self.startup_log.strip().splitlines()
+        return f": {lines[-1].strip()[:200]}" if lines else ""
 
     def _drain(self) -> str:
         return self.startup_log

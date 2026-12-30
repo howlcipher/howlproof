@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Name what could not run. `howlproof doctor` starts the browser instead of importing
+Playwright: it reported Playwright as available on a machine without the browser that this
+version of Playwright needs, and every browser check was then `UNAVAILABLE`. A service that
+ends before it answers is reported with its exit code and its last line, such as "Address
+already in use", not as "did not become ready within 20s". The test modules that start the
+fixture applications on ports 8731 and 8732 take turns, also across processes, so a suite
+split into parts no longer fails by its own neighbours, and a run with failures says at its
+end when no browser starts.
 Stop dropping text after an arrow such as `<-(D)---` in an acquired source. A source with
 no recorded content type is reduced from markup to text, and every `<` counted as the start
 of a tag, so everything up to the next `>` was lost: 78 percent of RFC 9449 and 54 percent
