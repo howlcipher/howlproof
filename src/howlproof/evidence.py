@@ -475,7 +475,8 @@ def environment_probe(tools: dict[str, list[str]]) -> dict[str, Any]:
                 "version": version[0][:200] if version else "",
                 "reason": ""
                 if completed.returncode == 0
-                else f"{argv[0]} exited {completed.returncode}",
+                else f"{argv[0]} exited {completed.returncode}"
+                + (f": {version[-1][:300]}" if version else ""),
             }
         except (OSError, subprocess.SubprocessError) as error:
             probed["tools"][name] = {
